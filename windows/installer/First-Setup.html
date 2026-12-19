@@ -9,46 +9,72 @@
     body { font: 1rem/1.65 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1.25rem; }
     h1 { line-height: 1.25; }
     h2 { font-size: 1.2rem; margin: 1.4rem 0 .45rem; }
+    h3 { font-size: 1.05rem; margin: 1.2rem 0 .45rem; }
     li { margin-bottom: .45rem; }
     a { text-underline-offset: .15em; }
   </style>
 </head>
 <body>
   <h1>BTDS の初回設定</h1>
-  <p>Windows と Android 1台で、同じ Bluetooth スピーカーを切り替えられるところまで進めます。中断した場合は、スタートメニューの「BTDS の初回設定ガイドを開く」から再開できます。</p>
-  <h2>1. 両方の端末を Tailscale につなぐ</h2>
-  <ol>
-    <li>PC とスマホそれぞれに Tailscale をインストールし、両方でサインインして接続します。初めて使う場合は同じアカウントで始めてください。すでに使っている場合は両方を同じ Tailscale ネットワーク（Tailnet）につなぎます。</li>
-    <li>スマホの Tailscale に表示される IPv4 アドレス（100. から始まる数字）を控えます。後で PC の招待画面に入力します。</li>
-  </ol>
+  <p>同じ Bluetooth スピーカーやヘッドホンを、2台の端末で切り替える手順です。まず<a href="#prepare">両方の端末を準備</a>し、その後で使う組み合わせの招待手順へ進んでください。</p>
+  <nav aria-label="端末の組み合わせ">
+    <ul>
+      <li><a href="#windows-android">Windows と Android</a></li>
+      <li><a href="#windows-windows">Windows 同士</a></li>
+      <li><a href="#android-android">Android 同士</a></li>
+    </ul>
+  </nav>
+
+  <h2 id="prepare">1. 両方の端末を準備する</h2>
+  <h3>同じ Tailscale ネットワークにつなぐ</h3>
+  <p>各端末に Tailscale をインストールし、同じ Tailscale ネットワーク（Tailnet）に接続します。初めて使う場合は同じアカウントで始めてください。招待を受け取る側で、Tailscale に表示される IPv4 アドレス（100. から始まる数字）を控えます。</p>
   <p><a href="https://tailscale.com/download">Tailscale を入手</a></p>
 
-  <h2>2. スマホに BTDS を入れる</h2>
-  <ol>
-    <li>スマホのカメラで下のダウンロード用 QR を読み、Windows のセットアップと同じ 1.0 の「Assets」から <code>BTDS-Android-1.0.apk</code> をダウンロードします。</li>
-    <li>スマホで APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、今 APK を開いたブラウザまたはファイルアプリを許可します。</li>
-  </ol>
+  <h3>使う端末に BTDS を入れる</h3>
+  <ul>
+    <li><strong>Windows</strong>の場合は <code>BTDS-Setup-1.0.exe</code> を実行します。このガイドがセットアップの完了画面から開いた PC にはインストール済みです。2台目の PC 用は下の Releases から入手できます。</li>
+    <li><strong>Android</strong>の場合は、下の QR コードをカメラで読み、Releases の「Assets」から <code>BTDS-Android-1.0.apk</code> を入手します。APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、APK を開いたブラウザまたはファイルアプリを許可してください。</li>
+  </ul>
   <p><a href="https://github.com/VTRiot/Bluetooth-Device-Switcher/releases"><img src="Android-Download.png" alt="GitHub Releases を開く QR コード" width="216" height="216"><br>Bluetooth Device Switcher の Releases</a></p>
+  <details>
+    <summary>Android の試用版が入っている場合</summary>
+    <p>公開版はアプリ一覧に「Bluetooth Device Switcher」として追加されます。試用版の「BTDS」で「常駐受信を停止」を選び、ホーム画面に戻ってから公開版を開きます。公開版で音声機器と切替端末を登録してください。試用版の登録は試用版の中に残ります。</p>
+    <p>パッケージが競合すると表示されたら、以前にダウンロードした APK を開いていないか確認し、Releases にある新しい APK をダウンロードし直してください。</p>
+  </details>
 
-  <h2>3. スピーカーを両方に登録する</h2>
+  <h3>同じ音声機器を両方に登録する</h3>
   <ol>
-    <li>Windows と Android の Bluetooth 設定で、同じスピーカーをそれぞれペアリングします。2台目をペアリングするときは、必要に応じて先に接続した端末でスピーカーを切断し、スピーカーをペアリングモードにします。</li>
-    <li>PC の BTDS で「機器・端末を管理」からペア済みのスピーカーを追加します。</li>
-    <li>スマホで BTDS を開き、「すべてのペア済み機器から追加」で同じスピーカーを追加します。「付近のデバイス」の確認が出たら許可します。</li>
+    <li>それぞれの端末の Bluetooth 設定で、同じ音声機器をペアリングします。2台目をペアリングするときは、必要に応じて先に接続した端末で音声機器を切断し、本体をペアリングモードにします。</li>
+    <li>Windows では BTDS の「機器・端末を管理」→「ペア済み機器から追加」で、Android では「すべてのペア済み機器から追加」で同じ音声機器を選びます。Android で「付近のデバイス」の確認が出たら許可します。</li>
   </ol>
 
-  <h2>4. PC に出した招待 QR をスマホで読む</h2>
+  <h2>2. BTDS で端末を招待する</h2>
+  <h3 id="windows-android">Windows と Android</h3>
   <ol>
-    <li>PC で「機器・端末を管理」→「切替端末の追加・編集」→「招待を送る」を開きます。スマホを選ぶか、手順1で控えた IPv4 を入力して「QR を表示」を押します。</li>
-    <li>スマホの BTDS で右上のメニュー →「切替端末を追加・設定」→「招待 QR コードを読み取る」を選びます。カメラを許可して PC の QR を読み、登録を確認します。</li>
-    <li>PC で QR を閉じ、端末の追加画面で「保存」を押します。招待 QR は自分の端末で読み取り、公開の場への共有は避けてください。</li>
+    <li>PC の BTDS で「機器・端末を管理」→「切替端末の追加・編集」→「招待を送る」を開きます。Android を選ぶか相手の Tailscale IPv4 を入力し、「QR を表示」を押します。</li>
+    <li>Android の BTDS で右上のメニュー →「切替端末を追加・設定」→「招待 QR コードを読み取る」を開きます。カメラを許可し、PC に表示した招待 QR を読み取って登録します。</li>
+    <li>PC で QR を閉じ、「切替端末の追加・編集」で「保存」を押します。</li>
   </ol>
 
-  <h2>5. スピーカーを切り替える</h2>
+  <h3 id="windows-windows">Windows 同士</h3>
   <ol>
-    <li>PC 側で「更新」を押し、スマホの行に Bluetooth の状態が出ることを確認します。「BTDS 応答なし」の場合はスマホの BTDS を開いたまま、両方の Tailscale 接続を確認します。Tailnet でアクセスを制限している場合は、両方向の TCP 47683 を許可します。</li>
-    <li>スマホをスピーカーにつないだ状態で、PC の BTDS から「この PC で使う」を押します。PC で音を再生し、スピーカーから聞こえれば初回設定は完了です。</li>
+    <li>1台目の PC で「機器・端末を管理」→「切替端末の追加・編集」→「招待を送る」を開きます。2台目を選ぶかその Tailscale IPv4 を入力し、「ファイルに保存」で招待ファイルを作ります。「切替端末の追加・編集」で「保存」を押します。</li>
+    <li>招待ファイルを2台目の PC に渡します。2台目の BTDS で「機器・端末を管理」→「切替端末の追加・編集」→「招待ファイル・QR 画像を開く」を選び、招待ファイルを読み込んで「保存」を押します。</li>
   </ol>
+
+  <h3 id="android-android">Android 同士</h3>
+  <ol>
+    <li>1台目で右上のメニュー →「切替端末を追加・設定」→「他の端末を招待」を開きます。2台目の Tailscale IPv4 を入力して「QR を表示」を押すと、1台目に相手が登録されます。</li>
+    <li>2台目の「招待 QR コードを読み取る」で1台目の QR を読み、登録を確定します。</li>
+  </ol>
+  <p>招待用の QR やファイルは、登録する端末の間だけで共有してください。</p>
+
+  <h2 id="switch">3. 音声機器を切り替える</h2>
+  <ol>
+    <li>各端末で同じ音声機器を選び、Windows の「更新」または Android の「接続状態を更新」で、相手の接続状態を確認します。</li>
+    <li>片方の端末で音声機器を使っている状態から、受け取りたい側の「この PC で使う」または「このスマホで使う」を押します。その端末で音を再生し、同じ音声機器から聞こえれば初回設定は完了です。</li>
+  </ol>
+  <p>相手の状態を確認できない場合は、両端で BTDS を開いたまま、Tailscale も接続中か確かめます。Tailnet の通信を制限している場合は、両方向の TCP 47683 を許可します。</p>
   <p>Windows へのサインイン時に BTDS は既定でタスクトレイに起動します。変更するには「機器・端末を管理」→「プリファレンス」→「起動設定」を開きます。</p>
 </body>
 </html>

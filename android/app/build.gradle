@@ -22,10 +22,10 @@ android {
     }
 
     defaultConfig {
-        applicationId = 'com.btds.probe'
+        applicationId = 'io.github.vtriot.btds'
         minSdk = 31
         targetSdk = 36
-        versionCode = 102
+        versionCode = 103
         versionName = '1.0'
         testInstrumentationRunner = 'com.btds.probe.SwitchProgressSmoke'
     }
