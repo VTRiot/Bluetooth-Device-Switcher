@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="BtdsLight" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#524287</item>
+        <item name="android:windowBackground">#FAF4EC</item>
+        <item name="android:colorBackground">#FFFCF8</item>
+        <item name="android:textColorPrimary">#201B35</item>
+        <item name="android:textColorSecondary">#594A72</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="BtdsDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#BB9BFF</item>
+        <item name="android:windowBackground">#171523</item>
+        <item name="android:colorBackground">#221F31</item>
+        <item name="android:textColorPrimary">#F5F1FC</item>
+        <item name="android:textColorSecondary">#C6BBD9</item>
+    </style>
+</resources>

@@ -1,0 +1,78 @@
+# ![Bluetooth Device Switcher — Windows と Android で Bluetooth オーディオを切り替え](docs/images/btds-banner.png)
+
+気に入っている Bluetooth スピーカーがある。でもマルチポイントに対応していなくて、スマホで聴いたあと PC で使いたいだけなのに、スマホで切断して、PC で接続し直すのが面倒だった。そこで、**次に使いたい端末からスピーカーを受け取る** Bluetooth Device Switcher（BTDS）を作りました。
+
+スマホで聴いていたスピーカーを、PC の「この PC で使う」で受け取れます。スマホに戻すときは「このスマホで使う」を押します。接続元が1台に特定できれば、自動でその端末から受け取ります。
+
+## 用意するもの
+
+- **音を再生する端末を2台以上** — Android スマホ・タブレット、Windows PC。Android 同士なら PC は不要です。
+- **共有したい Bluetooth 機器** — スピーカーやヘッドホンなど。
+- **Tailscale のアカウント** — 各端末を同じ Tailscale ネットワークにつなぎます。
+
+![左から、Android と Windows の端末、Bluetooth スピーカーとヘッドホン、Tailscale のアカウント](docs/images/btds-requirements.png)
+
+<details>
+<summary>対応環境と接続の詳細</summary>
+
+- **端末** — Android 12 以降が必要です。Windows は .NET Framework 4.8 が必要で、Windows 11 で試用しています。Windows 10 での動作は未確認です。
+- **Bluetooth 機器** — Bluetooth Classic のオーディオ機器を、使う端末すべてとペアリングします。MIATONE BoomPro で試用しました。Android の機種や OS によっては、アプリからの Bluetooth 接続・切断要求が拒否される場合があります。Android では「付近のデバイス」を許可し、QR 登録ではカメラも許可します。
+- **Tailscale** — 各端末にアプリを入れ、同じネットワーク（Tailnet）に参加します。アクセスを制限している場合は端末間の TCP 47683 を両方向に許可します。音は Bluetooth で再生し、Tailscale は状態の確認と切断依頼に使います。 [Tailscale の初期設定](https://tailscale.com/docs/how-to/quickstart)
+
+</details>
+
+## インストール
+
+[GitHub Releases](https://github.com/VTRiot/Bluetooth-Device-Switcher/releases) の 1.0 の Assets から、使う端末に合うファイルを入手します。
+
+### Windows と Android
+
+1. Windows で `BTDS-Setup-1.0.exe` を実行します。
+2. 完了画面の「BTDS の初回設定ガイドを開く」を選びます。ガイドに沿って Android に `BTDS-Android-1.0.apk` を入れ、Tailscale、スピーカー、招待 QR の順に設定します。
+3. スマホをスピーカーにつなぎ、PC の BTDS で「この PC で使う」を押して音を確認します。
+
+Windows へのサインイン時は、既定で BTDS がタスクトレイに起動します。「機器・端末を管理」→「プリファレンス」→「起動設定」で変更できます。初回ガイドはスタートメニューからも開けます。
+
+### Android 同士
+
+1. 両端末に `BTDS-Android-1.0.apk` をインストールし、Tailscale に接続します。Bluetooth 設定で同じスピーカーをそれぞれペアリングし、両方の BTDS の「すべてのペア済み機器から追加」で登録します。
+2. 片方の BTDS で右上のメニューから「切替端末を追加・設定」→「他の端末を招待」を開きます。相手の Tailscale IPv4 を入力して「QR を表示」を押します。
+3. 相手の BTDS で「招待 QR コードを読み取る」を選び、表示に沿って両端で登録を確定します。スピーカーを受け取りたい端末で「このスマホで使う」を押します。
+
+通常の切替では切替元の BTDS を起動しておきます。PC がトレイ常駐、Android が常駐受信中なら、画面を閉じていても受け付けます。切替元が電源オフの場合は、Android のメニューの「切替元の電源が切れているとき」から直接接続を試せます。
+
+以前の試用 APK から移る場合は、試用版をアンインストールして公開版を入れ、Android 側の BTDS の端末登録をやり直します。公開版では別の署名を使っています。
+
+## 今後の機能
+
+- macOS にも対応する予定です。
+
+## ソースからビルド
+
+### Windows
+
+.NET Framework 4.8、PowerShell 7、Inno Setup 6 を用意します。[BluetoothDevicePairing v14.0](https://github.com/PolarGoose/BluetoothDevicePairing/releases/tag/v14.0) の公式 ZIP を展開せずに `BluetoothDevicePairing.zip` として保存し、同版の `LICENSE.txt` と一緒に `windows/build/connector/` に置きます。Inno Setup が別の場所にある場合は、`-InnoCompiler` で `ISCC.exe` を指定できます。
+
+リポジトリ直下で実行します。初回ビルドでは QR コード用の ZXing.Net を NuGet から取得します。
+
+```powershell
+pwsh -NoProfile -File windows/Build-BTDS.ps1 -ConnectorDirectory windows/build/connector
+```
+
+セットアップは `windows/build/installer/BTDS-Setup-1.0.exe` に生成されます。
+
+### Android
+
+JDK 17、Gradle 9.1.0、Android SDK Platform 36 を用意し、Android の SDK フォルダを `ANDROID_HOME` に設定します。リポジトリ直下で実行します。
+
+```powershell
+gradle -p android :app:assembleRelease :app:lintDebug
+```
+
+`android/app/build/outputs/apk/release/app-release-unsigned.apk` が生成されます。Android にインストールできる配布用 APK にするには、リリース用の鍵で署名します。 [Android のアプリ署名](https://developer.android.com/studio/publish/app-signing)
+
+## 同梱ライブラリ
+
+Windows と Android の配布物に含まれるライブラリは [第三者ライセンス](THIRD-PARTY.md) に記載しています。
+
+公開版を更新する際は [メンテナンス手順](MAINTAINING.md) を参照してください。

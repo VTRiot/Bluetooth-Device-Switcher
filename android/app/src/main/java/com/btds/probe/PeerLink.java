@@ -1,0 +1,265 @@
+package com.btds.probe;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+final class PeerLink {
+    private static final int PORT = 47683;
+    private static final int DIRECTORY_FRAME_LIMIT = 16_384;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    interface Release {
+        String request(String peer, String device) throws IOException;
+    }
+
+    interface Status {
+        String request(String device) throws IOException;
+    }
+
+    static final class Config {
+        final String local;
+        final Map<String, byte[]> peers;
+        final Map<String, String> labels;
+
+        Config(String text) {
+            String[] lines = text.trim().split("\\R");
+            if (lines.length < 2 || lines.length > 33) throw new IllegalArgumentException();
+            local = tailAddress(lines[0].trim());
+            Map<String, byte[]> entries = new LinkedHashMap<>();
+            Map<String, String> names = new LinkedHashMap<>();
+            for (int index = 1; index < lines.length; index++) {
+                String[] pair = lines[index].trim().split("\\s+", 3);
+                if (pair.length < 2 || !pair[1].matches("[0-9a-fA-F]{64}")) throw new IllegalArgumentException();
+                String address = tailAddress(pair[0]);
+                if (local.equals(address) || entries.putIfAbsent(address, decode(pair[1])) != null) {
+                    throw new IllegalArgumentException();
+                }
+                names.put(address, pair.length == 3 ? pair[2] : address);
+            }
+            peers = Collections.unmodifiableMap(entries);
+            labels = Collections.unmodifiableMap(names);
+        }
+
+        static String updatePeer(String text, String address, String name) {
+            String[] lines = text.trim().split("\\R");
+            var result = new StringBuilder(lines[0]);
+            for (int index = 1; index < lines.length; index++) {
+                String[] fields = lines[index].trim().split("\\s+", 3);
+                if (!fields[0].equals(address)) result.append('\n').append(lines[index]);
+                else if (name != null) result.append('\n').append(address).append(' ').append(fields[1]).append(' ').append(name);
+            }
+            return result.indexOf("\n") < 0 ? "" : result.toString();
+        }
+
+        String directoryFor(String requester) {
+            var rows = new StringBuilder();
+            labels.forEach((address, label) -> {
+                if (!address.equals(requester)) {
+                    String name = label.replaceAll("\\p{Cc}", " ");
+                    rows.append(address).append('\t').append(name, 0, Math.min(name.length(), 80)).append('\n');
+                }
+            });
+            return "D" + Base64.getEncoder().encodeToString(rows.toString().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    static final class Listener implements AutoCloseable {
+        private final ServerSocket server;
+        private Socket active;
+
+        Listener(Config config, Release release) throws IOException {
+            this(config, release, device -> "UNKNOWN", null);
+        }
+
+        Listener(Config config, Release release, Status status, String deviceKind) throws IOException {
+            server = new ServerSocket();
+            try {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress(config.local, PORT));
+            } catch (IOException error) {
+                server.close();
+                throw error;
+            }
+            new Thread(() -> listen(config, release, status, deviceKind), "BTDS peer").start();
+        }
+
+        private void listen(Config config, Release release, Status status, String deviceKind) {
+            while (!server.isClosed()) {
+                try (Socket socket = server.accept()) {
+                    synchronized (this) {
+                        if (server.isClosed()) return;
+                        active = socket;
+                    }
+                    String peer = socket.getInetAddress().getHostAddress();
+                    byte[] key = config.peers.get(peer);
+                    if (key != null) respond(socket, key, peer, release, status, config, deviceKind);
+                } catch (IOException ignored) {
+                    if (server.isClosed()) return;
+                } finally {
+                    synchronized (this) { active = null; }
+                }
+            }
+        }
+
+        @Override public synchronized void close() throws IOException {
+            try { server.close(); }
+            finally { if (active != null) active.close(); }
+        }
+    }
+
+    static String request(Config config, String peer, String command, String address) throws IOException {
+        byte[] key = config.peers.get(peer);
+        if (key == null) throw new IOException("Unregistered peer");
+        try (Socket socket = new Socket()) {
+            socket.bind(new InetSocketAddress(config.local, 0));
+            socket.connect(new InetSocketAddress(peer, PORT), 3_000);
+            return exchange(socket, key, command, address);
+        }
+    }
+
+    static String exchange(Socket socket, byte[] key, String command, String address) throws IOException {
+        String challenge = read(socket, 3_000);
+        if (!challenge.matches("BTDS1 [0-9a-f]{32}")) throw new IOException("Invalid challenge");
+        String body = challenge.substring(6) + " " + command + " " + address;
+        send(socket, command + " " + address + " " + sign(key, "request " + body));
+        boolean directory = command.equals("DIRECTORY");
+        String[] response = read(socket, command.equals("RELEASE") ? 23_000 : 4_000,
+                directory ? DIRECTORY_FRAME_LIMIT : 128).split(" ", -1);
+        if (response.length != 2 || !response[0].matches(directory ? "D[A-Za-z0-9+/]*={0,2}" : "[A-Z_]{1,24}")
+                || !matches(key, "response " + body + " " + response[0], response[1])) {
+            throw new IOException("Invalid response");
+        }
+        return response[0];
+    }
+
+    static void respond(Socket socket, byte[] key, String peer, Release release) throws IOException {
+        respond(socket, key, peer, release, device -> "UNKNOWN");
+    }
+
+    static void respond(Socket socket, byte[] key, String peer, Release release, Status status) throws IOException {
+        respond(socket, key, peer, release, status, null, null);
+    }
+
+    private static void respond(Socket socket, byte[] key, String peer, Release release, Status status,
+            Config config, String deviceKind) throws IOException {
+        byte[] nonce = new byte[16];
+        RANDOM.nextBytes(nonce);
+        String challenge = hex(nonce);
+        send(socket, "BTDS1 " + challenge);
+        String[] request = read(socket, 3_000).split(" ", -1);
+        if (request.length != 3 || !(request[0].equals("PING") || request[0].equals("RELEASE")
+                || request[0].equals("STATUS") || (config != null && request[0].equals("DIRECTORY"))
+                || (deviceKind != null && request[0].equals("DEVICE_TYPE")))
+                || !request[1].matches("[0-9A-F]{12}")) return;
+        String body = challenge + " " + request[0] + " " + request[1];
+        if (!matches(key, "request " + body, request[2])) return;
+        String result = switch (request[0]) {
+            case "PING" -> "READY";
+            case "STATUS" -> status.request(request[1]);
+            case "DIRECTORY" -> config.directoryFor(peer);
+            case "DEVICE_TYPE" -> deviceKind;
+            default -> release.request(peer, request[1]);
+        };
+        send(socket, result + " " + sign(key, "response " + body + " " + result));
+    }
+
+    static String tailAddress(String value) {
+        if (!value.matches("100\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}")) throw new IllegalArgumentException();
+        String[] octets = value.split("\\.");
+        for (String octet : octets) {
+            int number = Integer.parseInt(octet);
+            if (number > 255 || !octet.equals(Integer.toString(number))) throw new IllegalArgumentException();
+        }
+        int range = Integer.parseInt(octets[1]);
+        if (range < 64 || range > 127) throw new IllegalArgumentException();
+        return value;
+    }
+
+    private static String read(Socket socket, int timeout) throws IOException {
+        return read(socket, timeout, 128);
+    }
+
+    private static String read(Socket socket, int timeout, int limit) throws IOException {
+        long end = System.nanoTime() + timeout * 1_000_000L;
+        StringBuilder line = new StringBuilder();
+        while (line.length() < limit) {
+            long remaining = (end - System.nanoTime()) / 1_000_000;
+            if (remaining <= 0) throw new IOException("Peer deadline");
+            socket.setSoTimeout((int) remaining);
+            int value = socket.getInputStream().read();
+            if (value == '\n') return line.toString();
+            if (value < 32 || value > 126) throw new IOException("Invalid frame");
+            line.append((char) value);
+        }
+        throw new IOException("Frame too long");
+    }
+
+    static Map<String, String> directory(Config config, String peer) throws IOException {
+        String reply = request(config, peer, "DIRECTORY", "000000000000");
+        try {
+            String list = new String(Base64.getDecoder().decode(reply.substring(1)), StandardCharsets.UTF_8);
+            var entries = new LinkedHashMap<String, String>();
+            for (String line : list.split("\n", 33)) {
+                int separator = line.indexOf('\t');
+                if (separator < 0) continue;
+                String address = tailAddress(line.substring(0, separator));
+                String label = line.substring(separator + 1).trim();
+                if (!address.equals(config.local) && !config.peers.containsKey(address)
+                        && !label.isEmpty() && label.length() <= 80 && label.chars().noneMatch(Character::isISOControl)) {
+                    entries.putIfAbsent(address, label);
+                }
+            }
+            return entries;
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid device directory", invalid);
+        }
+    }
+
+    private static void send(Socket socket, String line) throws IOException {
+        socket.getOutputStream().write((line + "\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static boolean matches(byte[] key, String body, String supplied) {
+        return supplied.matches("[0-9a-f]{64}")
+                && MessageDigest.isEqual(decode(sign(key, body)), decode(supplied));
+    }
+
+    private static String sign(byte[] key, String body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return hex(mac.doFinal(body.getBytes(StandardCharsets.US_ASCII)));
+        } catch (java.security.GeneralSecurityException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder text = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            text.append(Character.forDigit((value & 0xff) >> 4, 16));
+            text.append(Character.forDigit(value & 15, 16));
+        }
+        return text.toString();
+    }
+
+    private static byte[] decode(String hex) {
+        byte[] value = new byte[hex.length() / 2];
+        for (int index = 0; index < value.length; index++) {
+            value[index] = (byte) Integer.parseInt(hex.substring(index * 2, index * 2 + 2), 16);
+        }
+        return value;
+    }
+}

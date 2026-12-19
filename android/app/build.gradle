@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application' version '9.0.0'
+}
+
+dependencies {
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    // The scanner uses ContextCompat and ActivityCompat for camera permissions.
+    implementation 'androidx.core:core:1.15.0'
+}
+
+android {
+    namespace = 'com.btds.probe'
+    compileSdk = 36
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        applicationId = 'com.btds.probe'
+        minSdk = 31
+        targetSdk = 36
+        versionCode = 102
+        versionName = '1.0'
+        testInstrumentationRunner = 'com.btds.probe.SwitchProgressSmoke'
+    }
+}
