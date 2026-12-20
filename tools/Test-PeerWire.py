@@ -64,7 +64,10 @@ class WireTest {
                     }, address => address == "001122334455" ? "CONNECTED" : "DISCONNECTED",
                     () => (string)typeof(PeerLink).GetMethod("DirectoryFor",
                         System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
-                        .Invoke(null, new object[] { directory, "100.64.20.2" }), "PC");
+                        .Invoke(null, new object[] { directory, "100.64.20.2" }), "PC", (peer, address, command) => {
+                            Console.WriteLine(command + " " + address);
+                            return command.StartsWith("PIN_SET_", StringComparison.Ordinal) ? "PIN_SAVED" : "PIN_READY";
+                        });
             } finally { listener.Stop(); }
             return 0;
         }
@@ -129,14 +132,18 @@ public class WireTest {
                 Files.writeString(Path.of(args[1]), Integer.toString(listener.getLocalPort()));
                 try (Socket client = listener.accept()) {
                     var respond = PeerLink.class.getDeclaredMethod("respond", Socket.class, byte[].class, String.class,
-                            PeerLink.Release.class, PeerLink.Status.class, PeerLink.Config.class, String.class);
+                            PeerLink.Release.class, PeerLink.Status.class, PeerLink.Config.class, String.class, PeerLink.Pin.class);
                     respond.setAccessible(true);
                     PeerLink.Release release = (peer, address) -> {
                         System.out.println(address);
                         return address.equals("001122334455") ? "RELEASED" : "UNREGISTERED";
                     };
                     PeerLink.Status status = address -> address.equals("001122334455") ? "CONNECTED" : "DISCONNECTED";
-                    respond.invoke(null, client, key, "100.64.20.2", release, status, directory, "TABLET");
+                    PeerLink.Pin pin = (peer, address, command) -> {
+                        System.out.println(command + " " + address);
+                        return command.startsWith("PIN_SET_") ? "PIN_SAVED" : "PIN_READY";
+                    };
+                    respond.invoke(null, client, key, "100.64.20.2", release, status, directory, "TABLET", pin);
                 }
             }
             return;
@@ -245,6 +252,13 @@ def main():
         run_case(listener, client, folder, f"{name}-device-type-bad-key", "bad", "DEVICE_TYPE",
                  "000000000000", "REJECTED", "")
         run_case(listener, client, folder, f"{name}-status-bad-key", "bad", "STATUS",
+                 "001122334455", "REJECTED", "")
+        for action, target, expected in [("SET", "100_64_20_3", "PIN_SAVED"), ("CHECK", "100_64_20_3", "PIN_READY"),
+                                         ("APPLY", "OFF", "PIN_READY"), ("VERIFY", "100_64_20_3", "PIN_READY")]:
+            command = f"PIN_{action}_{target}"
+            run_case(listener, client, folder, f"{name}-pin-{action.lower()}", "good", command,
+                     "001122334455", expected, f"{command} 001122334455")
+        run_case(listener, client, folder, f"{name}-pin-invalid", "good", "PIN_SET_UNKNOWN",
                  "001122334455", "REJECTED", "")
         directory = "D" + base64.b64encode(b"100.64.20.3\tOther tablet\n").decode("ascii")
         run_case(listener, client, folder, f"{name}-directory", "good", "DIRECTORY",

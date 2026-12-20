@@ -102,6 +102,23 @@ namespace Btds
             main.Controls.Add(endpointList, 0, 2);
             endpointList.Items.Add("この PC");
             endpointList.SelectionMode = SelectionMode.None;
+            endpointList.MouseClick += async delegate(object sender, MouseEventArgs e)
+            {
+                int index = endpointList.IndexFromPoint(e.Location);
+                var device = registeredList.SelectedItem as BluetoothDevice;
+                if (e.Button != MouseButtons.Left || index < 0 || device == null || peers == null) return;
+                var item = endpointList.Items[index];
+                var row = endpointList.GetItemRectangle(index);
+                row.Width = endpointList.ClientSize.Width;
+                var card = DashboardCard(endpointList, row);
+                int width = EndpointBadgeWidth(endpointList, card, EndpointStatus(item));
+                var toggle = PinBounds(endpointList, card, width);
+                toggle.Inflate(endpointList.LogicalToDeviceUnits(5), endpointList.LogicalToDeviceUnits(10));
+                if (!toggle.Contains(e.Location)) return;
+                var peer = item as PeerEndpoint;
+                string endpoint = peer == null ? Multipoint.Local : peer.Address;
+                await SetFixedEndpoint(FixedEndpoint(DeviceKey(device)) == endpoint ? "" : endpoint);
+            };
             endpointList.ContextMenuStrip = endpointMenu;
             var copyRow = new ToolStripMenuItem("この行をコピー");
             endpointMenu.Items.Add(copyRow);
@@ -171,7 +188,7 @@ namespace Btds
             menuSettings.DropDownItems.Add("起動設定", null, delegate { StartupSettings.ShowFor(this); });
             preferences.Items.AddRange(new ToolStripItem[]
             {
-                add, peerSettings, new ToolStripSeparator(),
+                add, peerSettings, new ToolStripMenuItem("接続を残す端末…", null, delegate { ConfigureMultipoint(); }), new ToolStripSeparator(),
                 new ToolStripMenuItem("Bluetooth 設定を開く", null, delegate { OpenBluetoothSettings(); }),
                 new ToolStripMenuItem("サウンド設定を開く", null, delegate { OpenSoundSettings(); }),
                 new ToolStripSeparator(), menuSettings
@@ -225,9 +242,7 @@ namespace Btds
             // During a resize, the owner-draw notification can describe the previous width.
             var row = new Rectangle(0, e.Bounds.Top, list.ClientSize.Width, e.Bounds.Height);
             using (var clear = new SolidBrush(list.BackColor)) e.Graphics.FillRectangle(clear, row);
-            var card = Rectangle.Inflate(row, -px(2), -px(3));
-            card.Width--;
-            card.Height--;
+            var card = DashboardCard(list, row);
             if (card.Width <= 0 || card.Height <= 0) return;
             var item = list.Items[e.Index];
             bool device = list == registeredList;
@@ -243,10 +258,11 @@ namespace Btds
             int iconSize = px(23);
             Drawing.DrawMark(e.Graphics, new Rectangle(card.Left + px(13), card.Top + (card.Height - iconSize) / 2, iconSize, iconSize),
                 icon, selected || connected ? accent : palette.Muted);
-            int hintWidth = hint.Length == 0 ? 0 : Math.Min(card.Width / 2, Math.Max(px(90),
-                TextRenderer.MeasureText(e.Graphics, hint, Font).Width + px(8)));
+            int hintWidth = hint.Length == 0 ? 0 : EndpointBadgeWidth(list, card, hint);
+            var audio = registeredList.SelectedItem as BluetoothDevice;
+            bool showPin = !device && audio != null && peers != null;
             int textRight = card.Right - px(12);
-            int nameRight = hintWidth == 0 ? textRight : textRight - hintWidth - px(8);
+            int nameRight = hintWidth == 0 ? textRight : textRight - hintWidth - px(showPin ? 47 : 8);
             int nameX = card.Left + px(42);
             var caption = new Rectangle(nameX, card.Top, Math.Max(1, nameRight - nameX), card.Height);
             TextRenderer.DrawText(e.Graphics, item.ToString(), list.Font, caption, palette.Text,
@@ -258,8 +274,41 @@ namespace Btds
                     TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.Right
                     | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
+            if (showPin)
+            {
+                var peer = item as PeerEndpoint;
+                bool pinned = FixedEndpoint(DeviceKey(audio)) == (peer == null ? Multipoint.Local : peer.Address);
+                var track = PinBounds(list, card, hintWidth);
+                Color trackColor = pinned ? Color.FromArgb(0xF2, 0x6A, 0x19) : palette.Muted;
+                Drawing.FillCard(e.Graphics, track, track.Height / 2, trackColor, trackColor);
+                int knobSize = track.Height - px(4);
+                int knobX = pinned ? track.Right - knobSize - px(2) : track.Left + px(2);
+                using (var knob = new SolidBrush(Color.White))
+                    e.Graphics.FillEllipse(knob, knobX, track.Top + px(2), knobSize, knobSize);
+            }
             if (device && (e.State & DrawItemState.Focus) != 0)
                 ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(card, -4, -4), palette.Text, palette.Selected);
+        }
+
+        private static Rectangle DashboardCard(ListBox list, Rectangle row)
+        {
+            var card = Rectangle.Inflate(row, -list.LogicalToDeviceUnits(2), -list.LogicalToDeviceUnits(3));
+            card.Width--;
+            card.Height--;
+            return card;
+        }
+
+        private int EndpointBadgeWidth(ListBox list, Rectangle card, string hint)
+        {
+            return Math.Min(card.Width / 2, Math.Max(list.LogicalToDeviceUnits(90),
+                TextRenderer.MeasureText(hint, Font).Width + list.LogicalToDeviceUnits(8)));
+        }
+
+        private static Rectangle PinBounds(ListBox list, Rectangle card, int statusWidth)
+        {
+            int height = list.LogicalToDeviceUnits(20);
+            return new Rectangle(card.Right - statusWidth - list.LogicalToDeviceUnits(50),
+                card.Top + (card.Height - height) / 2, list.LogicalToDeviceUnits(32), height);
         }
 
         private string EndpointStatus(object item)
@@ -268,8 +317,9 @@ namespace Btds
             var device = registeredList.SelectedItem as BluetoothDevice;
             if (device == null) return "機器を選択";
             if (peer == null) return device.Connected ? "接続中" : "切断中";
-            return peer.State == "CONNECTED" ? "接続中"
-                : peer.State == "DISCONNECTED" ? "切断中"
+            return peer.State == "CONNECTED" || peer.State == "MP_CONNECTED" || peer.State == "FIXED_CONNECTED" ? "接続中"
+                : peer.State == "DISCONNECTED" || peer.State == "MP_DISCONNECTED" || peer.State == "FIXED_DISCONNECTED" ? "切断中"
+                : peer.State == "MP_BUSY" ? "切替中"
                 : peer.State == "UNREGISTERED" ? "未登録"
                 : peer.State == "NO_REPLY" ? "BTDS 応答なし"
                 : peer.State == "REPLY_UNVERIFIED" ? "BTDS 照合失敗"
@@ -290,9 +340,12 @@ namespace Btds
         private void RefreshDashboardSummary()
         {
             var device = registeredList.SelectedItem as BluetoothDevice;
-            var owners = endpointList.Items.OfType<PeerEndpoint>().Where(peer => peer.State == "CONNECTED").ToArray();
+            var owners = endpointList.Items.OfType<PeerEndpoint>().Where(peer =>
+                peer.State == "CONNECTED" || peer.State == "MP_CONNECTED" || peer.State == "FIXED_CONNECTED").ToArray();
             bool uncertain = endpointList.Items.OfType<PeerEndpoint>()
-                .Any(peer => peer.State != "CONNECTED" && peer.State != "DISCONNECTED" && peer.State != "UNREGISTERED");
+                .Any(peer => peer.State != "CONNECTED" && peer.State != "DISCONNECTED" && peer.State != "UNREGISTERED"
+                    && peer.State != "MP_CONNECTED" && peer.State != "MP_DISCONNECTED"
+                    && peer.State != "FIXED_CONNECTED" && peer.State != "FIXED_DISCONNECTED");
             deviceTitle.Text = device == null ? "機器を選んでください" : device.Name;
             deviceSummary.Text = device == null ? "左の一覧から選択"
                 : owners.Length + (device.Connected ? 1 : 0) > 1 ? "複数の端末で接続中"

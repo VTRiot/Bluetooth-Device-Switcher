@@ -32,8 +32,8 @@
 
   <h3>使う端末に BTDS を入れる</h3>
   <ul>
-    <li><strong>Windows</strong>の場合は <code>BTDS-Setup-1.0.exe</code> を実行します。このガイドがセットアップの完了画面から開いた PC にはインストール済みです。2台目の PC 用は下の Releases から入手できます。</li>
-    <li><strong>Android</strong>の場合は、下の QR コードをカメラで読み、Releases の「Assets」から <code>BTDS-Android-1.0.apk</code> を入手します。APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、APK を開いたブラウザまたはファイルアプリを許可してください。</li>
+    <li><strong>Windows</strong>の場合は <code>BTDS-Setup-1.0.1.exe</code> を実行します。このガイドがセットアップの完了画面から開いた PC にはインストール済みです。2台目の PC 用は下の Releases から入手できます。</li>
+    <li><strong>Android</strong>の場合は、下の QR コードをカメラで読み、Releases の「Assets」から <code>BTDS-Android-1.0.1.apk</code> を入手します。APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、APK を開いたブラウザまたはファイルアプリを許可してください。</li>
   </ul>
   <p><a href="https://github.com/VTRiot/Bluetooth-Device-Switcher/releases"><img src="Android-Download.png" alt="GitHub Releases を開く QR コード" width="216" height="216"><br>Bluetooth Device Switcher の Releases</a></p>
   <details>
@@ -66,6 +66,12 @@
   <ol>
     <li>1台目で右上のメニュー →「切替端末を追加・設定」→「他の端末を招待」を開きます。2台目の Tailscale IPv4 を入力して「QR を表示」を押すと、1台目に相手が登録されます。</li>
     <li>2台目の「招待 QR コードを読み取る」で1台目の QR を読み、登録を確定します。</li>
+  </ol>
+  <h2>マルチポイントで1台の接続を残す</h2>
+  <ol>
+    <li>ヘッドホンのマルチポイントを有効にします。参加する全端末を BTDS 1.0.1 に更新し、同じヘッドホンを BTDS に追加して、参加端末を互いに登録します。</li>
+    <li>いずれかの BTDS でヘッドホンを選び、接続状態の左にあるトグルで固定する端末をオンにします。設定は参加端末に反映されます。</li>
+    <li>使いたい端末で「この PC で使う」または「このスマホで使う」を押すと、BTDS は固定側の接続を維持して、残り1枠を切り替えます。</li>
   </ol>
   <p>招待用の QR やファイルは、登録する端末の間だけで共有してください。</p>
 

@@ -48,6 +48,7 @@ public final class PeerReceiverService extends Service {
 
     // These guards are written on the Android main looper by the Activity and service.
     static boolean localBusy;
+    static String multipointSwitchAddress;
     static boolean remoteBusy;
     static String receiverStatus = CHECKING;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -174,7 +175,9 @@ public final class PeerReceiverService extends Service {
         if (listener != null && text.equals(activeConfig)) return;
         closeListener();
         try {
-            listener = new PeerLink.Listener(config, this::release, this::status, deviceKind(this));
+            listener = new PeerLink.Listener(config, this::release, this::status, deviceKind(this),
+                    (peer, address, command) -> FixedEndpointSync.receive(config, preferences, handler, peer, address,
+                            command, () -> stopped || remoteBusy || localBusy));
             activeConfig = text;
             retriedBind = false;
             handler.removeCallbacks(retryBind);
@@ -221,7 +224,9 @@ public final class PeerReceiverService extends Service {
         handler.post(() -> {
             BluetoothDevice device = findDevice(address);
             result.complete(device == null ? absentStatus(address)
-                    : readStatus(state(BluetoothProfile.A2DP, device), state(BluetoothProfile.HEADSET, device)));
+                    : Multipoint.status(preferences.getString(Multipoint.key(address), ""),
+                            address.equals(multipointSwitchAddress) || address.equals(FixedEndpointSync.syncingAddress),
+                            readStatus(state(BluetoothProfile.A2DP, device), state(BluetoothProfile.HEADSET, device))));
         });
         return await(result, 3_000);
     }
@@ -229,8 +234,13 @@ public final class PeerReceiverService extends Service {
     private String release(String peer, String address) {
         CompletableFuture<String> result = new CompletableFuture<>();
         handler.post(() -> {
-            if (result.isDone() || stopped || listener == null || localBusy || remoteBusy) {
+            if (result.isDone() || stopped || listener == null || localBusy || remoteBusy
+                    || FixedEndpointSync.syncingAddress != null) {
                 result.complete("BUSY");
+                return;
+            }
+            if (Multipoint.LOCAL.equals(preferences.getString(Multipoint.key(address), ""))) {
+                result.complete("FIXED");
                 return;
             }
             BluetoothDevice device = findDevice(address);

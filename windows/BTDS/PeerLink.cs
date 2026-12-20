@@ -76,14 +76,16 @@ namespace Btds
         private TcpClient active;
         private volatile bool stopped;
 
-        public PeerLink(PeerConfig config, Func<string, string, string> release, Func<string, string> status = null)
+        public PeerLink(PeerConfig config, Func<string, string, string> release, Func<string, string> status = null,
+            Func<string, string, string, string> pin = null)
         {
             listener = new TcpListener(IPAddress.Parse(config.Local), Port);
             listener.Start();
-            Task.Run(() => Listen(config, release, status));
+            Task.Run(() => Listen(config, release, status, pin));
         }
 
-        private void Listen(PeerConfig config, Func<string, string, string> release, Func<string, string> status)
+        private void Listen(PeerConfig config, Func<string, string, string> release, Func<string, string> status,
+            Func<string, string, string, string> pin)
         {
             while (!stopped)
             {
@@ -99,7 +101,7 @@ namespace Btds
                         string peer = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
                         byte[] key;
                         if (config.Peers.TryGetValue(peer, out key))
-                            Respond(client.GetStream(), key, peer, release, status, () => DirectoryFor(config, peer), "PC");
+                            Respond(client.GetStream(), key, peer, release, status, () => DirectoryFor(config, peer), "PC", pin);
                     }
                 }
                 catch (IOException) { if (stopped) return; }
@@ -159,7 +161,8 @@ namespace Btds
             try
             {
                 Send(stream, command + " " + address + " " + Sign(key, "request " + body));
-                result = Read(stream, command == "RELEASE" ? 23000 : 4000, directory ? DirectoryFrameLimit : 128).Split(' ');
+                result = Read(stream, command == "RELEASE" || command.StartsWith("PIN_SET_", StringComparison.Ordinal)
+                    ? 23000 : 4000, directory ? DirectoryFrameLimit : 128).Split(' ');
             }
             catch (IOException failed) { throw new PeerReplyException("Peer did not complete the exchange.", failed); }
             if (result.Length != 2 || !Regex.IsMatch(result[0], directory ? @"\AD[A-Za-z0-9+/]*={0,2}\z" : @"\A[A-Z_]{1,24}\z") ||
@@ -168,19 +171,23 @@ namespace Btds
         }
 
         internal static void Respond(NetworkStream stream, byte[] key, string peer, Func<string, string, string> release,
-            Func<string, string> status = null, Func<string> directory = null, string deviceKind = null)
+            Func<string, string> status = null, Func<string> directory = null, string deviceKind = null,
+            Func<string, string, string, string> pin = null)
         {
             byte[] nonce = new byte[16];
             using (var random = RandomNumberGenerator.Create()) random.GetBytes(nonce);
             string challenge = Hex(nonce);
             Send(stream, "BTDS1 " + challenge);
             string[] request = Read(stream, 3000).Split(' ');
-            if (request.Length != 3 || (request[0] != "PING" && request[0] != "RELEASE" && request[0] != "STATUS"
+            bool pinCommand = request.Length == 3 && pin != null
+                && Regex.IsMatch(request[0], @"\APIN_(SET|CHECK|APPLY|VERIFY)_(OFF|100_[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3})\z");
+            if (request.Length != 3 || (!pinCommand && request[0] != "PING" && request[0] != "RELEASE" && request[0] != "STATUS"
                 && (request[0] != "DIRECTORY" || directory == null) && (request[0] != "DEVICE_TYPE" || deviceKind == null)) ||
                 !Regex.IsMatch(request[1], @"\A[0-9A-F]{12}\z")) return;
             string body = challenge + " " + request[0] + " " + request[1];
             if (!Matches(key, "request " + body, request[2])) return;
-            string result = request[0] == "DEVICE_TYPE" ? deviceKind : request[0] == "DIRECTORY" ? directory()
+            string result = pinCommand ? pin(peer, request[1], request[0])
+                : request[0] == "DEVICE_TYPE" ? deviceKind : request[0] == "DIRECTORY" ? directory()
                 : request[0] == "PING" ? "READY" : request[0] == "STATUS"
                 ? (status == null ? "UNKNOWN" : status(request[1])) : release(peer, request[1]);
             Send(stream, result + " " + Sign(key, "response " + body + " " + result));

@@ -103,7 +103,7 @@ public final class ProbeActivity extends Activity {
     private final EnumSet<AudioProfile> requested = EnumSet.noneOf(AudioProfile.class);
     private SharedPreferences preferences;
     private BluetoothAdapter adapter;
-    private boolean destroyed;
+    private volatile boolean destroyed;
     private Spinner picker;
     private TextView stateView;
     private TextView headsetStateView;
@@ -124,7 +124,7 @@ public final class ProbeActivity extends Activity {
     private Map<String, String> ownerKinds = Map.of();
     private int ownerQuery;
     private boolean ownersLoading;
-    private boolean resumed;
+    private volatile boolean resumed;
     private String shownLocalOwner;
     private long nextOwnerRefresh;
     private PeerLink.Config ownerConfig;
@@ -369,6 +369,7 @@ public final class ProbeActivity extends Activity {
     @Override protected void onDestroy() {
         destroyed = true;
         PeerReceiverService.localBusy = false;
+        PeerReceiverService.multipointSwitchAddress = null;
         if (switchProgress != null) switchProgress.close();
         if (releaseOperation != null) releaseOperation.result.complete("UNAVAILABLE");
         handler.removeCallbacksAndMessages(null);
@@ -406,6 +407,8 @@ public final class ProbeActivity extends Activity {
         popup.getMenu().add(0, 4, 0, enabled ? "常駐受信を停止" : "常駐受信を開始");
         popup.getMenu().add(0, 5, 0, diagnostics.getVisibility() == View.VISIBLE ? "詳細・診断を閉じる" : "詳細・診断を開く");
         popup.getMenu().add(0, 6, 0, "Bluetooth 設定");
+        var fixed = popup.getMenu().add(0, 8, 0, "接続を残す端末…");
+        fixed.setEnabled(selectedDevice() != null);
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1 -> showPeerMenu();
@@ -415,6 +418,7 @@ public final class ProbeActivity extends Activity {
                 case 5 -> diagnostics.setVisibility(diagnostics.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
                 case 6 -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
                 case 7 -> confirmLocalConnection(selectedDevice());
+                case 8 -> configureMultipoint();
                 default -> { return false; }
             }
             return true;
@@ -422,23 +426,83 @@ public final class ProbeActivity extends Activity {
         popup.show();
     }
 
+    private String fixedEndpoint(BluetoothDevice device) {
+        return device == null ? "" : preferences.getString(Multipoint.key(deviceAddress(device)), "");
+    }
+
+    private boolean pinSettingsBusy;
+    private String shownFixedEndpoint;
+
+    private void configureMultipoint() {
+        BluetoothDevice device = selectedDevice();
+        if (!isIdle() || device == null) return;
+        PeerLink.Config config = peers;
+        var addresses = new java.util.ArrayList<String>();
+        var names = new java.util.ArrayList<String>();
+        addresses.add("");
+        names.add("オフ");
+        addresses.add(Multipoint.LOCAL);
+        names.add("この Android 端末");
+        if (config != null) config.labels.forEach((address, name) -> {
+            addresses.add(address);
+            names.add(name);
+        });
+        int[] selected = {addresses.indexOf(fixedEndpoint(device))};
+        new AlertDialog.Builder(this).setTitle("接続を残す端末\n全端末で同じ端末を選択")
+                .setSingleChoiceItems(names.toArray(new String[0]), selected[0], (list, index) -> selected[0] = index)
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    if (selected[0] < 0 || !isIdle() || config != peers || !device.equals(selectedDevice())) return;
+                    setFixedEndpoint(addresses.get(selected[0]));
+                })
+                .show();
+    }
+
+    private void setFixedEndpoint(String endpoint) {
+        var config = peers;
+        var device = selectedDevice();
+        if (!isIdle() || pinSettingsBusy || config == null || device == null || !hasVpnAddress(config.local)) {
+            Toast.makeText(this, "切替端末と Tailscale の接続を確認してください。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pinSettingsBusy = true;
+        renderOwners(shownLocalOwner);
+        renderState();
+        new Thread(() -> {
+            String result = FixedEndpointSync.change(config, preferences, handler, deviceAddress(device), endpoint,
+                    this::bluetoothBusy);
+            handler.post(() -> {
+                if (destroyed) return;
+                pinSettingsBusy = false;
+                shownLocalOwner = null;
+                Toast.makeText(this, "PIN_SAVED".equals(result) ? "固定端末の指定を保存しました。"
+                        : "固定端末の指定を全台に確認できません。参加端末の試用版と Tailscale の接続を確認してください。",
+                        Toast.LENGTH_LONG).show();
+                refreshOwners();
+            });
+        }, "BTDS fixed endpoint").start();
+    }
+
     private void renderOwners(String local) {
         shownLocalOwner = local;
+        shownFixedEndpoint = fixedEndpoint(selectedDevice());
         ownerCaption.setText(selectedDevice() == null ? "Bluetooth 機器を選んでください"
                 : label(selectedDevice()) + " の Bluetooth 接続状態");
         ownerRows.removeAllViews();
         addOwnerRow("この端末", selectedDevice() == null ? "機器を選択" : ownerStatusLabel(local),
-                local, PeerReceiverService.deviceKind(this), true);
+                local, PeerReceiverService.deviceKind(this), Multipoint.LOCAL);
         if (peers == null) return;
         for (var peer : peers.labels.entrySet()) {
             String state = ownerStates.get(peer.getKey());
             String label = selectedDevice() == null ? "機器を選択" : state == null && ownersLoading
                     ? "確認中…" : ownerStatusLabel(state);
-            addOwnerRow(peer.getValue(), label, state, ownerKinds.get(peer.getKey()), false);
+            addOwnerRow(peer.getValue(), label, state, ownerKinds.get(peer.getKey()), peer.getKey());
         }
     }
 
-    private void addOwnerRow(String name, String description, String state, String kind, boolean local) {
+    private void addOwnerRow(String name, String description, String state, String kind, String endpoint) {
+        boolean local = Multipoint.LOCAL.equals(endpoint);
+        boolean connected = "CONNECTED".equals(state) || "MP_CONNECTED".equals(state) || "FIXED_CONNECTED".equals(state);
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(48));
@@ -454,7 +518,7 @@ public final class ProbeActivity extends Activity {
 
         int labelColor = dark ? 0xfff5f1fc : 0xff201b35;
         int statusColor = dark ? 0xffc6bbd9 : 0xff594a72;
-        if ("CONNECTED".equals(state)) {
+        if (connected) {
             statusColor = local ? (dark ? 0xff83e0a5 : 0xff17613b) : (dark ? 0xffffca72 : 0xff865006);
         }
         ImageView icon = new ImageView(this);
@@ -480,13 +544,30 @@ public final class ProbeActivity extends Activity {
         titleSlot.setMarginEnd(dp(8));
         row.addView(title, titleSlot);
 
+        if (selectedDevice() != null && peers != null) {
+            var pin = new android.widget.Switch(this);
+            int[][] states = { {android.R.attr.state_checked}, {} };
+            pin.setTrackTintList(new ColorStateList(states, new int[] {0xfff26a19, statusColor}));
+            pin.setThumbTintList(ColorStateList.valueOf(0xffffffff));
+            pin.setShowText(false);
+            boolean checked = endpoint.equals(shownFixedEndpoint);
+            pin.setChecked(checked);
+            pin.setContentDescription(name + " の接続を残す");
+            pin.setEnabled(!pinSettingsBusy);
+            pin.setOnClickListener(view -> {
+                pin.setChecked(checked);
+                setFixedEndpoint(checked ? "" : endpoint);
+            });
+            row.addView(pin, new LinearLayout.LayoutParams(-2, dp(48)));
+        }
+
         TextView status = new TextView(this);
         status.setText(description);
         status.setTextSize(14);
         status.setTextColor(statusColor);
         status.setGravity(Gravity.END);
-        if ("CONNECTED".equals(state)) status.setTypeface(null, Typeface.BOLD);
-        row.addView(status, new LinearLayout.LayoutParams(dp(108), -2));
+        if (connected) status.setTypeface(null, Typeface.BOLD);
+        row.addView(status, new LinearLayout.LayoutParams(dp(100), -2));
     }
 
     private static String ownerStatusLabel(String state) {
@@ -494,6 +575,11 @@ public final class ProbeActivity extends Activity {
         return switch (state) {
             case "CONNECTED" -> "接続中";
             case "DISCONNECTED" -> "切断中";
+            case "FIXED_CONNECTED" -> "接続中";
+            case "FIXED_DISCONNECTED" -> "切断中";
+            case "MP_CONNECTED" -> "接続中";
+            case "MP_DISCONNECTED" -> "切断中";
+            case "MP_BUSY" -> "切替中";
             case "UNREGISTERED" -> "機器が未登録";
             case "TAILSCALE_OFF" -> "Tailscale 未接続";
             case "NO_REPLY" -> "BTDS 応答なし・照合失敗";
@@ -732,14 +818,15 @@ public final class ProbeActivity extends Activity {
         int headsetState = availability == null ? profileState(AudioProfile.HFP, device) : -1;
         stateView.setText("A2DP · " + stateText(availability, device, a2dpState));
         headsetStateView.setText("HFP · " + stateText(availability, device, headsetState));
-        boolean idle = isIdle();
+        boolean idle = isIdle() && !pinSettingsBusy;
         refresh.setEnabled(idle);
         addDevice.setEnabled(idle && !pairedDevices.isEmpty());
         settings.setEnabled(idle);
         menuButton.setEnabled(idle);
         refreshOwnersButton.setEnabled(idle && device != null && peers != null);
-        String local = PeerReceiverService.readStatus(releaseState(a2dpState), releaseState(headsetState));
-        if (!local.equals(shownLocalOwner)) renderOwners(local);
+        String local = Multipoint.status(fixedEndpoint(device), false,
+                PeerReceiverService.readStatus(releaseState(a2dpState), releaseState(headsetState)));
+        if (!local.equals(shownLocalOwner) || !fixedEndpoint(device).equals(shownFixedEndpoint)) renderOwners(local);
         boolean receiveInBackground = preferences.getBoolean(PeerReceiverService.BACKGROUND_KEY, true);
         receiverStateView.setVisibility(receiveInBackground ? View.VISIBLE : View.GONE);
         receiverStateView.setText(receiveInBackground ? PeerReceiverService.receiverStatus : "");
@@ -752,9 +839,10 @@ public final class ProbeActivity extends Activity {
             connect.setText(peers == null ? "このスマホで接続を試す" : "このスマホで使う");
         }
         connect.setEnabled(idle && a2dpState == BluetoothProfile.STATE_DISCONNECTED);
-        disconnect.setEnabled(idle && a2dpState == BluetoothProfile.STATE_CONNECTED);
-        disconnectHeadset.setEnabled(idle && headsetState == BluetoothProfile.STATE_CONNECTED);
-        releaseAudio.setEnabled(idle && a2dpState >= 0 && headsetState >= 0
+        boolean canRelease = idle && !Multipoint.LOCAL.equals(fixedEndpoint(device));
+        disconnect.setEnabled(canRelease && a2dpState == BluetoothProfile.STATE_CONNECTED);
+        disconnectHeadset.setEnabled(canRelease && headsetState == BluetoothProfile.STATE_CONNECTED);
+        releaseAudio.setEnabled(canRelease && a2dpState >= 0 && headsetState >= 0
                 && (a2dpState == BluetoothProfile.STATE_CONNECTED
                     || headsetState == BluetoothProfile.STATE_CONNECTED));
     }
@@ -792,6 +880,7 @@ public final class ProbeActivity extends Activity {
     private void start(AudioProfile profile, boolean connecting) {
         if (!isIdle()) return;
         BluetoothDevice device = selectedDevice();
+        if (!connecting && Multipoint.LOCAL.equals(fixedEndpoint(device))) return;
         int expected = connecting ? BluetoothProfile.STATE_DISCONNECTED : BluetoothProfile.STATE_CONNECTED;
         if (profileState(profile, device) != expected) {
             String message = "直前に Bluetooth の状態が変わりました。機器の状態を確認してください。";
@@ -827,13 +916,17 @@ public final class ProbeActivity extends Activity {
     }
 
     private boolean isIdle() {
-        return operation == null && releaseOperation == null && !requestingPeer && !PeerReceiverService.remoteBusy;
+        return !bluetoothBusy() && FixedEndpointSync.syncingAddress == null;
+    }
+
+    private boolean bluetoothBusy() {
+        return operation != null || releaseOperation != null || requestingPeer || PeerReceiverService.remoteBusy;
     }
 
     private void startRelease() {
         if (!isIdle()) return;
         BluetoothDevice device = selectedDevice();
-        if (device == null) return;
+        if (device == null || Multipoint.LOCAL.equals(fixedEndpoint(device))) return;
         releaseOperation = new ReleaseOperation(device, label(device), null);
         sampleRelease();
     }
@@ -1322,8 +1415,11 @@ public final class ProbeActivity extends Activity {
             return;
         }
         try {
-            peerListener = new PeerLink.Listener(peers, this::releaseForPeer, this::statusForPeer,
-                    PeerReceiverService.deviceKind(this));
+            var config = peers;
+            peerListener = new PeerLink.Listener(config, this::releaseForPeer, this::statusForPeer,
+                    PeerReceiverService.deviceKind(this),
+                    (peer, address, command) -> FixedEndpointSync.receive(config, preferences, handler, peer, address,
+                            command, this::bluetoothBusy));
         } catch (IOException failed) {
             observationView.setText("端末間の待ち受けを開始できません。Tailnet の接続を確認してください。");
         }
@@ -1339,9 +1435,11 @@ public final class ProbeActivity extends Activity {
                         .anyMatch(candidate -> candidate.replace(":", "").equalsIgnoreCase(address));
                 result.complete(registered ? "UNKNOWN" : "UNREGISTERED");
             } else {
-                result.complete(PeerReceiverService.readStatus(
+                result.complete(Multipoint.status(fixedEndpoint(device),
+                        address.equals(PeerReceiverService.multipointSwitchAddress) || address.equals(FixedEndpointSync.syncingAddress),
+                        PeerReceiverService.readStatus(
                         releaseState(profileState(AudioProfile.A2DP, device)),
-                        releaseState(profileState(AudioProfile.HFP, device))));
+                        releaseState(profileState(AudioProfile.HFP, device)))));
             }
         });
         try { return result.get(3, TimeUnit.SECONDS); }
@@ -1361,6 +1459,10 @@ public final class ProbeActivity extends Activity {
         handler.post(() -> {
             if (result.isDone() || destroyed || peerListener == null || !isIdle()) {
                 result.complete("BUSY");
+                return;
+            }
+            if (Multipoint.LOCAL.equals(preferences.getString(Multipoint.key(address), ""))) {
+                result.complete("FIXED");
                 return;
             }
             BluetoothDevice device = registeredDevices.stream()
@@ -1397,6 +1499,11 @@ public final class ProbeActivity extends Activity {
         BluetoothDevice device = selectedDevice();
         PeerLink.Config config = peers;
         if (!isIdle() || device == null) return;
+        String fixed = fixedEndpoint(device);
+        if (!fixed.isEmpty()) {
+            chooseMultipoint(config, device, fixed);
+            return;
+        }
         if (config == null) {
             connectLocally();
             return;
@@ -1430,6 +1537,10 @@ public final class ProbeActivity extends Activity {
                         } else {
                             var states = new LinkedHashMap<String, String>();
                             requests.forEach((peer, status) -> states.put(peer, status.join()));
+                            if (states.values().stream().anyMatch(Multipoint::isConfigured)) {
+                                finishSwitch(false, MULTIPOINT_BLOCKED);
+                                return;
+                            }
                             SwitchSource source = SwitchSource.from(states);
                             switch (source.action()) {
                                 case RELEASE -> takeFrom(config, device, source.candidates().get(0));
@@ -1442,6 +1553,69 @@ public final class ProbeActivity extends Activity {
                         renderState();
                     }
                 }));
+    }
+
+    private static final String MULTIPOINT_BLOCKED =
+            "接続を残す端末または空き枠を確認できません。参加端末の BTDS、Bluetooth、固定設定を確認してください。";
+
+    private void chooseMultipoint(PeerLink.Config config, BluetoothDevice device, String fixed) {
+        switchProgress = new SwitchProgress(this, true);
+        if (config == null) {
+            finishSwitch(false, MULTIPOINT_BLOCKED);
+            return;
+        }
+        if (!hasVpnAddress(config.local)) {
+            showTailscaleRecovery();
+            return;
+        }
+        String address = deviceAddress(device);
+        PeerReceiverService.multipointSwitchAddress = address;
+        requestingPeer = true;
+        switchProgress.step(0, "固定端末と交代する端末の接続状態を確認しています");
+        renderState();
+        new Thread(() -> {
+            boolean ready = prepareMultipoint(config, address, fixed);
+            handler.post(() -> {
+                if (destroyed) return;
+                requestingPeer = false;
+                if (!resumed) {
+                    PeerReceiverService.multipointSwitchAddress = null;
+                    switchProgress.close();
+                } else if (canContinueSwitch(config, device)) {
+                    if (ready) connectAfterLookup(device, "空き枠を確認しました。このスマホに接続しています");
+                    else finishSwitch(false, MULTIPOINT_BLOCKED);
+                }
+                renderState();
+            });
+        }, "BTDS multipoint switch").start();
+    }
+
+    private boolean prepareMultipoint(PeerLink.Config config, String address, String fixed) {
+        if (!FixedEndpointSync.verify(config, address, fixed)) return false;
+        Multipoint.Plan plan = Multipoint.plan(queryMultipointStates(config, address), fixed);
+        if (!plan.ready() || destroyed || !resumed) return false;
+        if (plan.source() != null) {
+            handler.post(() -> {
+                if (!destroyed) switchProgress.step(1, config.labels.get(plan.source()) + " の切断を待っています");
+            });
+            try {
+                if (!"RELEASED".equals(PeerLink.request(config, plan.source(), "RELEASE", address))) return false;
+            } catch (IOException failed) {
+                return false;
+            }
+        }
+        if (!FixedEndpointSync.verify(config, address, fixed)) return false;
+        Multipoint.Plan latest = Multipoint.plan(queryMultipointStates(config, address), fixed);
+        return latest.ready() && latest.source() == null;
+    }
+
+    private static Map<String, String> queryMultipointStates(PeerLink.Config config, String address) {
+        var requests = new LinkedHashMap<String, CompletableFuture<String>>();
+        config.peers.keySet().forEach(peer -> requests.put(peer,
+                CompletableFuture.supplyAsync(() -> queryOwnerStatus(config, peer, address))));
+        var states = new LinkedHashMap<String, String>();
+        requests.forEach((peer, status) -> states.put(peer, status.join()));
+        return states;
     }
 
     private void showSourceChoices(PeerLink.Config config, BluetoothDevice device, SwitchSource source,
@@ -1482,6 +1656,8 @@ public final class ProbeActivity extends Activity {
 
     private boolean canConnectLocally(BluetoothDevice device) {
         return isIdle() && device != null && hasPermission()
+                && fixedEndpoint(device).isEmpty()
+                && (!device.equals(ownerDevice) || ownerStates.values().stream().noneMatch(Multipoint::isConfigured))
                 && profileState(AudioProfile.A2DP, device) == BluetoothProfile.STATE_DISCONNECTED;
     }
 
@@ -1505,9 +1681,7 @@ public final class ProbeActivity extends Activity {
 
     private void connectAfterLookup(BluetoothDevice device, String detail) {
         if (profileState(AudioProfile.A2DP, device) == BluetoothProfile.STATE_CONNECTED) {
-            String message = "このスマホで接続済みです。音を確認してください。";
-            observationView.setText(message);
-            finishSwitch(true, message);
+            confirmConnected(device);
         } else {
             switchProgress.step(2, detail);
             start(AudioProfile.A2DP, true);
@@ -1558,8 +1732,33 @@ public final class ProbeActivity extends Activity {
     }
 
     private void finishSwitch(boolean success, String message) {
+        PeerReceiverService.multipointSwitchAddress = null;
         if (switchProgress != null) switchProgress.finish(success, message);
         nextOwnerRefresh = 0;
+    }
+
+    private void confirmConnected(BluetoothDevice device) {
+        String message = "このスマホで接続しました。音を確認してください。";
+        String fixed = fixedEndpoint(device);
+        if (fixed.isEmpty() || Multipoint.LOCAL.equals(fixed) || PeerReceiverService.multipointSwitchAddress == null) {
+            finishSwitch(true, message);
+            return;
+        }
+        PeerLink.Config config = peers;
+        String address = deviceAddress(device);
+        requestingPeer = true;
+        switchProgress.step(2, "固定端末の接続が維持されているか確認しています");
+        new Thread(() -> {
+            boolean maintained = Multipoint.FIXED_CONNECTED.equals(queryOwnerStatus(config, fixed, address));
+            handler.post(() -> {
+                if (destroyed) return;
+                requestingPeer = false;
+                String result = maintained ? message : "このスマホは接続しましたが、固定端末の接続を確認できませんでした。";
+                observationView.setText(result);
+                finishSwitch(maintained, result);
+                renderState();
+            });
+        }, "BTDS multipoint confirmation").start();
     }
 
     private void showTailscaleRecovery() {
@@ -1613,7 +1812,7 @@ public final class ProbeActivity extends Activity {
             outcome = "目標状態を観測 (" + elapsed + " ms)";
             operation = null;
             if (current.target == BluetoothProfile.STATE_CONNECTED) {
-                finishSwitch(true, "このスマホで接続しました。音を確認してください。");
+                confirmConnected(current.device);
             }
         } else if (elapsed >= OBSERVATION_LIMIT_MS) {
             outcome = "観測期限切れ (" + elapsed + " ms)";

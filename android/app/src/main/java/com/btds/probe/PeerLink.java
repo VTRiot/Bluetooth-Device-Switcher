@@ -28,6 +28,10 @@ final class PeerLink {
         String request(String device) throws IOException;
     }
 
+    interface Pin {
+        String request(String peer, String device, String command) throws IOException;
+    }
+
     static final class Config {
         final String local;
         final Map<String, byte[]> peers;
@@ -84,6 +88,10 @@ final class PeerLink {
         }
 
         Listener(Config config, Release release, Status status, String deviceKind) throws IOException {
+            this(config, release, status, deviceKind, null);
+        }
+
+        Listener(Config config, Release release, Status status, String deviceKind, Pin pin) throws IOException {
             server = new ServerSocket();
             try {
                 server.setReuseAddress(true);
@@ -92,10 +100,10 @@ final class PeerLink {
                 server.close();
                 throw error;
             }
-            new Thread(() -> listen(config, release, status, deviceKind), "BTDS peer").start();
+            new Thread(() -> listen(config, release, status, deviceKind, pin), "BTDS peer").start();
         }
 
-        private void listen(Config config, Release release, Status status, String deviceKind) {
+        private void listen(Config config, Release release, Status status, String deviceKind, Pin pin) {
             while (!server.isClosed()) {
                 try (Socket socket = server.accept()) {
                     synchronized (this) {
@@ -104,7 +112,7 @@ final class PeerLink {
                     }
                     String peer = socket.getInetAddress().getHostAddress();
                     byte[] key = config.peers.get(peer);
-                    if (key != null) respond(socket, key, peer, release, status, config, deviceKind);
+                    if (key != null) respond(socket, key, peer, release, status, config, deviceKind, pin);
                 } catch (IOException ignored) {
                     if (server.isClosed()) return;
                 } finally {
@@ -135,7 +143,7 @@ final class PeerLink {
         String body = challenge.substring(6) + " " + command + " " + address;
         send(socket, command + " " + address + " " + sign(key, "request " + body));
         boolean directory = command.equals("DIRECTORY");
-        String[] response = read(socket, command.equals("RELEASE") ? 23_000 : 4_000,
+        String[] response = read(socket, command.equals("RELEASE") || command.startsWith("PIN_SET_") ? 23_000 : 4_000,
                 directory ? DIRECTORY_FRAME_LIMIT : 128).split(" ", -1);
         if (response.length != 2 || !response[0].matches(directory ? "D[A-Za-z0-9+/]*={0,2}" : "[A-Z_]{1,24}")
                 || !matches(key, "response " + body + " " + response[0], response[1])) {
@@ -149,23 +157,25 @@ final class PeerLink {
     }
 
     static void respond(Socket socket, byte[] key, String peer, Release release, Status status) throws IOException {
-        respond(socket, key, peer, release, status, null, null);
+        respond(socket, key, peer, release, status, null, null, null);
     }
 
     private static void respond(Socket socket, byte[] key, String peer, Release release, Status status,
-            Config config, String deviceKind) throws IOException {
+            Config config, String deviceKind, Pin pin) throws IOException {
         byte[] nonce = new byte[16];
         RANDOM.nextBytes(nonce);
         String challenge = hex(nonce);
         send(socket, "BTDS1 " + challenge);
         String[] request = read(socket, 3_000).split(" ", -1);
-        if (request.length != 3 || !(request[0].equals("PING") || request[0].equals("RELEASE")
+        boolean pinCommand = request.length == 3 && pin != null
+                && request[0].matches("PIN_(SET|CHECK|APPLY|VERIFY)_(OFF|100_[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3})");
+        if (request.length != 3 || !(pinCommand || request[0].equals("PING") || request[0].equals("RELEASE")
                 || request[0].equals("STATUS") || (config != null && request[0].equals("DIRECTORY"))
                 || (deviceKind != null && request[0].equals("DEVICE_TYPE")))
                 || !request[1].matches("[0-9A-F]{12}")) return;
         String body = challenge + " " + request[0] + " " + request[1];
         if (!matches(key, "request " + body, request[2])) return;
-        String result = switch (request[0]) {
+        String result = pinCommand ? pin.request(peer, request[1], request[0]) : switch (request[0]) {
             case "PING" -> "READY";
             case "STATUS" -> status.request(request[1]);
             case "DIRECTORY" -> config.directoryFor(peer);

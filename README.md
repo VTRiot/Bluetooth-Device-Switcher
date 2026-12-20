@@ -23,12 +23,12 @@
 
 ## インストール
 
-[GitHub Releases](https://github.com/VTRiot/Bluetooth-Device-Switcher/releases) の 1.0 の Assets から、使う端末に合うファイルを入手します。
+[GitHub Releases](https://github.com/VTRiot/Bluetooth-Device-Switcher/releases) の 1.0.1 の Assets から、使う端末に合うファイルを入手します。
 
 ### Windows と Android
 
-1. Windows で `BTDS-Setup-1.0.exe` を実行します。
-2. 完了画面の「BTDS の初回設定ガイドを開く」を選びます。ガイドに沿って Android に `BTDS-Android-1.0.apk` を入れ、Tailscale、スピーカー、招待 QR の順に設定します。
+1. Windows で `BTDS-Setup-1.0.1.exe` を実行します。
+2. 完了画面の「BTDS の初回設定ガイドを開く」を選びます。ガイドに沿って Android に `BTDS-Android-1.0.1.apk` を入れ、Tailscale、スピーカー、招待 QR の順に設定します。
 3. スマホをスピーカーにつなぎ、PC の BTDS で「この PC で使う」を押して音を確認します。
 
 Windows へのサインイン時は、既定で BTDS がタスクトレイに起動します。「機器・端末を管理」→「プリファレンス」→「起動設定」で変更できます。初回ガイドはスタートメニューからも開けます。
@@ -41,13 +41,24 @@ Windows へのサインイン時は、既定で BTDS がタスクトレイに起
 
 ### Android 同士
 
-1. 両端末に `BTDS-Android-1.0.apk` をインストールし、Tailscale に接続します。Bluetooth 設定で同じスピーカーをそれぞれペアリングし、両方の BTDS の「すべてのペア済み機器から追加」で登録します。
+1. 両端末に `BTDS-Android-1.0.1.apk` をインストールし、Tailscale に接続します。Bluetooth 設定で同じスピーカーをそれぞれペアリングし、両方の BTDS の「すべてのペア済み機器から追加」で登録します。
 2. 片方の BTDS で右上のメニューから「切替端末を追加・設定」→「他の端末を招待」を開きます。相手の Tailscale IPv4 を入力して「QR を表示」を押します。
 3. 相手の BTDS で「招待 QR コードを読み取る」を選び、表示に沿って両端で登録を確定します。スピーカーを受け取りたい端末で「このスマホで使う」を押します。
 
 通常の切替では切替元の BTDS を起動しておきます。PC がトレイ常駐、Android が常駐受信中なら、画面を閉じていても受け付けます。切替元が電源オフの場合は、Android のメニューの「切替元の電源が切れているとき」から直接接続を試せます。
 
 Android の公開版はアプリ一覧に「Bluetooth Device Switcher」として追加されます。試用版「BTDS」が入っている場合は、先に試用版の常駐受信を停止してアプリを閉じ、公開版で音声機器と切替端末を登録してください。試用版の登録はそのアプリに残ります。
+
+## マルチポイントで1台の接続を残す
+
+たとえばスマホの接続を残し、もう1枠を PC とタブレットで交代できます。WH-1000XM5 で試用しました。
+
+1. ヘッドホンのマルチポイントを有効にします。参加する全端末を BTDS 1.0.1 に更新してください。
+2. 同じヘッドホンを全端末でペアリングして BTDS に追加し、参加端末を互いに登録します。
+3. いずれかの BTDS でヘッドホンを選び、「接続中」の左にあるトグルで固定する端末をオンにします。選んだ端末は全台に反映されます。別の端末をオンにすると以前の固定が外れます。
+4. 使いたい端末で「この PC で使う」または「このスマホで使う」を押します。BTDS は交代元だけを切断し、空きが確認できてから交代先をつなぎます。
+
+固定の変更と切替には、参加端末の BTDS と Tailscale を起動しておいてください。固定端末の接続や空きが確認できない場合、切替は止まります。
 
 ## 今後の機能
 
@@ -65,7 +76,7 @@ Android の公開版はアプリ一覧に「Bluetooth Device Switcher」とし�
 pwsh -NoProfile -File windows/Build-BTDS.ps1 -ConnectorDirectory windows/build/connector
 ```
 
-セットアップは `windows/build/installer/BTDS-Setup-1.0.exe` に生成されます。
+セットアップは `windows/build/installer/BTDS-Setup-1.0.1.exe` に生成されます。
 
 ### Android
 

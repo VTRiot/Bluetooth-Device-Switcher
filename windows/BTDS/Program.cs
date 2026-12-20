@@ -17,8 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Bluetooth Device Switcher")]
 [assembly: System.Reflection.AssemblyProduct("Bluetooth Device Switcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace Btds
@@ -105,6 +106,157 @@ namespace Btds
         private PeerConfig peers;
         private PeerLink peerLink;
         private bool switching;
+        private volatile string multipointSwitchAddress;
+        private volatile string pinSyncAddress;
+        private bool pinSettingsBusy;
+
+        private static string FixedEndpoint(string address)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(OptionsKey + @"\Multipoint"))
+                return key == null ? "" : key.GetValue(address, "") as string ?? "";
+        }
+
+        private async void ConfigureMultipoint()
+        {
+            var device = registeredList.SelectedItem as BluetoothDevice;
+            if (device == null || switching) return;
+            string address = DeviceKey(device);
+            var choices = new List<PeerEndpoint>
+            {
+                new PeerEndpoint { Address = "", Label = "オフ" },
+                new PeerEndpoint { Address = Multipoint.Local, Label = "この PC" }
+            };
+            choices.AddRange(endpointList.Items.OfType<PeerEndpoint>());
+            using (var dialog = new BtdsDialog(this, "接続を残す端末", new Size(520, 350)))
+            {
+                var layout = BtdsDialog.Stack();
+                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                var hint = new Label { Text = "マルチポイントを有効にし、参加するすべての BTDS で同じ端末を選んでください。", AutoSize = true, MaximumSize = new Size(450, 0) };
+                var list = new ListBox { Dock = DockStyle.Fill, AccessibleName = "固定端末", IntegralHeight = false };
+                list.Items.AddRange(choices.ToArray());
+                string saved = FixedEndpoint(address);
+                list.SelectedIndex = choices.FindIndex(choice => choice.Address == saved);
+                var confirm = dialog.ActionButton("保存");
+                confirm.DialogResult = DialogResult.OK;
+                confirm.Enabled = list.SelectedItem != null;
+                list.SelectedIndexChanged += delegate { confirm.Enabled = list.SelectedItem != null; };
+                var cancel = dialog.ActionButton("キャンセル");
+                cancel.DialogResult = DialogResult.Cancel;
+                layout.Controls.Add(hint, 0, 0);
+                layout.Controls.Add(list, 0, 1);
+                layout.Controls.Add(BtdsDialog.Actions(confirm, cancel), 0, 2);
+                dialog.Controls.Add(layout);
+                dialog.StyleList(list);
+                dialog.AcceptButton = confirm;
+                dialog.CancelButton = cancel;
+                if (dialog.ShowDialog(this) != DialogResult.OK || list.SelectedItem == null) return;
+                await SetFixedEndpoint(((PeerEndpoint)list.SelectedItem).Address);
+            }
+        }
+
+        private async Task SetFixedEndpoint(string endpoint)
+        {
+            var device = registeredList.SelectedItem as BluetoothDevice;
+            var config = peers;
+            if (device == null || config == null || !config.HasTunnelAddress() || switching || pinSettingsBusy) return;
+            string address = DeviceKey(device);
+            string target = endpoint == Multipoint.Local ? config.Local : endpoint.Length == 0 ? Multipoint.Off : endpoint;
+            string coordinator = Multipoint.Coordinator(config);
+            pinSettingsBusy = true;
+            UpdateActions();
+            status.Text = "固定端末の指定を反映しています…";
+            string result;
+            try
+            {
+                result = await Task.Run(() => coordinator == config.Local
+                    ? ApplyFixedToGroup(config, address, target)
+                    : RequestPin(config, coordinator, "SET", address, target));
+            }
+            finally { pinSettingsBusy = false; }
+            if (IsDisposed) return;
+            status.Text = result == "PIN_SAVED" ? "固定端末の指定を保存しました。"
+                : "固定端末の指定を全台に確認できません。参加端末の試用版と Tailscale の接続を確認してください。";
+            UpdateActions();
+            await RefreshOwners();
+        }
+
+        private string PinRequest(PeerConfig config, string peer, string address, string command)
+        {
+            int end = command.IndexOf('_', 4);
+            string action = command.Substring(4, end - 4);
+            string target = command.Substring(end + 1).Replace('_', '.');
+            if (target != Multipoint.Off && target != config.Local && !config.Peers.ContainsKey(target)) return "UNAVAILABLE";
+            string coordinator = Multipoint.Coordinator(config);
+            if (action == "SET")
+                return coordinator == config.Local ? ApplyFixedToGroup(config, address, target) : "UNAVAILABLE";
+            if (action == "VERIFY")
+                return pinSyncAddress != address && FixedEndpoint(address) == LocalFixedValue(config, target) ? "PIN_READY" : "UNAVAILABLE";
+            if (peer != coordinator || !handoff.Wait(0)) return "BUSY";
+            try
+            {
+                if (!IsRegisteredAddress(address)) return "UNREGISTERED";
+                if (action == "APPLY") SaveFixedEndpoint(address, LocalFixedValue(config, target));
+                return "PIN_READY";
+            }
+            finally { handoff.Release(); }
+        }
+
+        private string ApplyFixedToGroup(PeerConfig config, string address, string target)
+        {
+            if (!handoff.Wait(0)) return "BUSY";
+            pinSyncAddress = address;
+            try
+            {
+                if (!IsRegisteredAddress(address)) return "UNREGISTERED";
+                var recipients = config.Peers.Keys.OrderBy(peer => peer != target).ToArray();
+                if (!GroupPinRequest(config, recipients, "CHECK", address, target)) return "UNAVAILABLE";
+                if (target == config.Local) SaveFixedEndpoint(address, Multipoint.Local);
+                if (target != Multipoint.Off && target != config.Local
+                    && RequestPin(config, target, "APPLY", address, target) != "PIN_READY") return "UNAVAILABLE";
+                if (!GroupPinRequest(config, recipients.Where(peer => peer != target), "APPLY", address, target))
+                    return "UNAVAILABLE";
+                SaveFixedEndpoint(address, LocalFixedValue(config, target));
+                return "PIN_SAVED";
+            }
+            finally
+            {
+                pinSyncAddress = null;
+                handoff.Release();
+            }
+        }
+
+        private static bool GroupPinRequest(PeerConfig config, IEnumerable<string> recipients, string action,
+            string address, string target)
+        {
+            var requests = recipients.Select(peer => Task.Run(() => RequestPin(config, peer, action, address, target))).ToArray();
+            return Task.WhenAll(requests).GetAwaiter().GetResult().All(result => result == "PIN_READY");
+        }
+
+        private static string RequestPin(PeerConfig config, string peer, string action, string address, string target)
+        {
+            try { return PeerLink.Request(config, peer, Multipoint.Command(action, target), address); }
+            catch (IOException) { return "UNAVAILABLE"; }
+            catch (SocketException) { return "UNAVAILABLE"; }
+        }
+
+        private static string LocalFixedValue(PeerConfig config, string target)
+        {
+            return target == Multipoint.Off ? "" : target == config.Local ? Multipoint.Local : target;
+        }
+
+        private static void SaveFixedEndpoint(string address, string endpoint)
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(OptionsKey + @"\Multipoint"))
+                key.SetValue(address, endpoint);
+        }
+
+        private static bool IsRegisteredAddress(string address)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(OptionsKey + @"\Devices"))
+                return key != null && key.GetValue(address) != null;
+        }
         private bool readingPeers;
         private bool refreshPeersAgain;
         private readonly System.Windows.Forms.Timer ownerRefresh = new System.Windows.Forms.Timer();
@@ -115,7 +267,7 @@ namespace Btds
         {
             SuspendLayout();
             Version version = typeof(Program).Assembly.GetName().Version;
-            Text = "BTDS " + version.ToString(2);
+            Text = "BTDS " + version.ToString(version.Build == 0 ? 2 : 3);
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Yu Gothic UI", DashboardFontSize);
             MinimumSize = new Size(820, 520);
@@ -330,7 +482,8 @@ namespace Btds
             try
             {
                 var device = PeerHandoff.FindPaired(ulong.Parse(address, NumberStyles.HexNumber, CultureInfo.InvariantCulture));
-                return device == null ? "UNREGISTERED" : device.Connected ? "CONNECTED" : "DISCONNECTED";
+                return device == null ? "UNREGISTERED" : Multipoint.Status(FixedEndpoint(address),
+                    multipointSwitchAddress == address || pinSyncAddress == address, device.Connected ? "CONNECTED" : "DISCONNECTED");
             }
             catch (Win32Exception) { return "UNKNOWN"; }
         }
@@ -339,16 +492,17 @@ namespace Btds
         {
             var selected = registeredList.SelectedItem as BluetoothDevice;
             UpdateHandoffButtons(selected != null, selected != null && selected.Connected);
-            peerSettings.Enabled = !switching;
-            registeredList.Enabled = !switching;
+            peerSettings.Enabled = !switching && !pinSettingsBusy;
+            registeredList.Enabled = !switching && !pinSettingsBusy;
         }
 
         private void UpdateHandoffButtons(bool selected, bool connected)
         {
-            bool available = !switching && !reading && selected;
+            bool available = !switching && !pinSettingsBusy && !reading && selected;
             take.Enabled = available && !connected;
             take.Text = connected ? "この PC で接続済み" : "この PC で使う";
-            drop.Enabled = available && connected;
+            var device = registeredList.SelectedItem as BluetoothDevice;
+            drop.Enabled = available && connected && (device == null || FixedEndpoint(DeviceKey(device)) != Multipoint.Local);
             drop.Visible = connected;
         }
 
@@ -407,7 +561,9 @@ namespace Btds
                     status.Text = "Tailscale に接続してください。";
                     return;
                 }
-                peerLink = new PeerLink(peers, ReleaseForPeer, ReadPeerStatus);
+                var config = peers;
+                peerLink = new PeerLink(config, ReleaseForPeer, ReadPeerStatus,
+                    (peer, address, command) => PinRequest(config, peer, address, command));
                 status.Text = "";
             }
             catch (Exception error)
@@ -444,6 +600,7 @@ namespace Btds
                 ulong numeric = ulong.Parse(address, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 using (var key = Registry.CurrentUser.OpenSubKey(OptionsKey + @"\Devices"))
                     if (key == null || key.GetValue(address) == null) return "UNREGISTERED";
+                if (FixedEndpoint(address) == Multipoint.Local) return "FIXED";
                 BluetoothDevice device = PeerHandoff.FindPaired(numeric);
                 if (device == null) return "UNREGISTERED";
                 Tuple<string, DateTime> reservation;
@@ -461,6 +618,9 @@ namespace Btds
         {
             var device = registeredList.SelectedItem as BluetoothDevice;
             if (device == null || device.Connected || !handoff.Wait(0)) return;
+            string address = DeviceKey(device);
+            string fixedEndpoint = FixedEndpoint(address);
+            if (fixedEndpoint.Length != 0) multipointSwitchAddress = address;
             switching = true;
             soundSettings.Visible = false;
             UpdateActions();
@@ -479,6 +639,8 @@ namespace Btds
                     string connector = PeerHandoff.FindConnector();
                     BluetoothDevice current = PeerHandoff.FindPaired(device.Address);
                     if (current == null) return "UNREGISTERED";
+                    if (fixedEndpoint.Length != 0)
+                        return await TakeMultipoint(config, address, fixedEndpoint, connector, progress).ConfigureAwait(false);
                     if (!current.Connected)
                     {
                         if (config != null)
@@ -486,6 +648,7 @@ namespace Btds
                             if (!config.HasTunnelAddress()) return "PEER_UNAVAILABLE";
                             progress.Report(Tuple.Create(0, "登録端末の接続状態を確認しています"));
                             var states = await QueryStates(config, DeviceKey(device)).ConfigureAwait(false);
+                            if (states.Values.Any(Multipoint.IsConfigured)) return "MULTIPOINT_BLOCKED";
                             var owners = states.Where(pair => pair.Value == "CONNECTED").Select(pair => pair.Key).ToArray();
                             if (owners.Length > 1) return "MULTIPLE_OWNERS";
                             bool uncertain = states.Values.Any(state => state != "CONNECTED" && state != "DISCONNECTED" && state != "UNREGISTERED");
@@ -514,6 +677,7 @@ namespace Btds
             }
             finally
             {
+                multipointSwitchAddress = null;
                 handoff.Release();
                 switching = false;
             }
@@ -530,6 +694,9 @@ namespace Btds
                 : outcome == "LINK_UNCONFIRMED" ? "Windows で Bluetooth 接続の成立を確認できませんでした。"
                 : outcome == "WINDOWS_QUERY_FAILED" ? "Windows の Bluetooth または音声状態を取得できませんでした。"
                 : outcome == "MULTIPLE_OWNERS" ? "複数の端末で接続中です。使わない端末から機器を切断してください。"
+                : outcome == "MULTIPOINT_BLOCKED" ? "接続を残す端末または空き枠を確認できません。参加端末の BTDS、Bluetooth、固定設定を確認してください。"
+                : outcome == "FIXED_UNVERIFIED" ? "この PC は接続しましたが、固定端末の接続を確認できませんでした。"
+                : outcome == "FIXED" ? "切替元は接続を残す端末に設定されています。"
                 : outcome == "OWNER_UNKNOWN" ? "接続先を確認できません。登録端末の BTDS と Tailscale を確認してください。"
                 : outcome == "SOURCE_NOT_RELEASED" || outcome == "PEER_UNAVAILABLE"
                     ? "切替元の解放を確認できませんでした。相手の BTDS と Tailscale を確認してください。"
@@ -544,10 +711,46 @@ namespace Btds
             UpdateActions();
         }
 
+        private static async Task<string> TakeMultipoint(PeerConfig config, string address, string fixedEndpoint,
+            string connector, IProgress<Tuple<int, string>> progress)
+        {
+            if (config == null || !config.HasTunnelAddress()) return "MULTIPOINT_BLOCKED";
+            progress.Report(Tuple.Create(0, "固定端末と交代する端末の接続状態を確認しています"));
+            string target = fixedEndpoint == Multipoint.Local ? config.Local : fixedEndpoint;
+            if (!GroupPinRequest(config, config.Peers.Keys, "VERIFY", address, target)) return "MULTIPOINT_BLOCKED";
+            var states = await QueryStates(config, address).ConfigureAwait(false);
+            string source;
+            if (!Multipoint.TryPlan(states, fixedEndpoint, out source)) return "MULTIPOINT_BLOCKED";
+            string result = PeerHandoff.ConnectAfterRelease(address, connector, () =>
+            {
+                if (source != null)
+                {
+                    progress.Report(Tuple.Create(1, config.Labels[source] + " の切断を待っています"));
+                    string released = PeerLink.Request(config, source, "RELEASE", address);
+                    if (released != "RELEASED") return released == "UNAVAILABLE" ? "MULTIPOINT_BLOCKED" : released;
+                }
+                if (!GroupPinRequest(config, config.Peers.Keys, "VERIFY", address, target)) return "MULTIPOINT_BLOCKED";
+                var latest = QueryStates(config, address).GetAwaiter().GetResult();
+                string occupied;
+                if (!Multipoint.TryPlan(latest, fixedEndpoint, out occupied) || occupied != null)
+                    return "MULTIPOINT_BLOCKED";
+                progress.Report(Tuple.Create(2, "この PC の Bluetooth 接続と音声出力先を確認しています"));
+                return "RELEASED";
+            });
+            if ((result == "ROUTED" || result == "LINK_ONLY") && fixedEndpoint != Multipoint.Local)
+            {
+                var latest = await QueryStates(config, address).ConfigureAwait(false);
+                string state;
+                if (!latest.TryGetValue(fixedEndpoint, out state) || state != Multipoint.FixedConnected)
+                    return "FIXED_UNVERIFIED";
+            }
+            return result;
+        }
+
         private async Task DropDevice()
         {
             var device = registeredList.SelectedItem as BluetoothDevice;
-            if (device == null || !handoff.Wait(0)) return;
+            if (device == null || FixedEndpoint(DeviceKey(device)) == Multipoint.Local || !handoff.Wait(0)) return;
             switching = true;
             UpdateActions();
             status.Text = "この PC の切断を確認しています…";
