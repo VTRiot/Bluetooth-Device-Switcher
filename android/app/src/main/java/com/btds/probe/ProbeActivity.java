@@ -1732,8 +1732,12 @@ public final class ProbeActivity extends Activity {
     }
 
     private void finishSwitch(boolean success, String message) {
+        finishSwitch(success, message, "切替を確認できませんでした");
+    }
+
+    private void finishSwitch(boolean success, String message, String warningTitle) {
         PeerReceiverService.multipointSwitchAddress = null;
-        if (switchProgress != null) switchProgress.finish(success, message);
+        if (switchProgress != null) switchProgress.finish(success, message, warningTitle);
         nextOwnerRefresh = 0;
     }
 
@@ -1749,13 +1753,19 @@ public final class ProbeActivity extends Activity {
         requestingPeer = true;
         switchProgress.step(2, "固定端末の接続が維持されているか確認しています");
         new Thread(() -> {
-            boolean maintained = Multipoint.FIXED_CONNECTED.equals(queryOwnerStatus(config, fixed, address));
+            String fixedState = Multipoint.confirmFixedConnection(
+                    () -> queryOwnerStatus(config, fixed, address), () -> SystemClock.sleep(1_000));
+            boolean maintained = Multipoint.FIXED_CONNECTED.equals(fixedState);
             handler.post(() -> {
                 if (destroyed) return;
                 requestingPeer = false;
-                String result = maintained ? message : "このスマホは接続しましたが、固定端末の接続を確認できませんでした。";
+                boolean disconnected = Multipoint.FIXED_DISCONNECTED.equals(fixedState);
+                String result = maintained ? message : message + (disconnected
+                        ? "\n固定端末の Bluetooth 接続が切れています。"
+                        : "\n固定端末の Bluetooth 接続状態を取得できませんでした。");
                 observationView.setText(result);
-                finishSwitch(maintained, result);
+                finishSwitch(maintained, result,
+                        disconnected ? "固定端末が切断されました" : "固定端末の状態を確認できませんでした");
                 renderState();
             });
         }, "BTDS multipoint confirmation").start();

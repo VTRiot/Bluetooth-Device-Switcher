@@ -29,6 +29,26 @@ internal static class MultipointTest
             || Multipoint.Status("", false, "CONNECTED") != "CONNECTED")
             throw new InvalidOperationException("Unexpected BTDS status.");
         Console.WriteLine("Multipoint: 9 plans and 3 status checks passed.");
+        Confirm("FIXED_CONNECTED", "FIXED_CONNECTED");
+        Confirm("FIXED_CONNECTED", "FIXED_DISCONNECTED", "FIXED_CONNECTED");
+        Confirm("FIXED_CONNECTED", "NO_REPLY", "FIXED_CONNECTED");
+        Confirm("FIXED_DISCONNECTED", "FIXED_DISCONNECTED", "FIXED_DISCONNECTED");
+        Confirm("NO_REPLY", "FIXED_DISCONNECTED", "NO_REPLY");
+        Confirm("NO_REPLY", "NO_REPLY", "NO_REPLY");
+        Console.WriteLine("Multipoint: 6 post-connect confirmation checks passed.");
+    }
+
+    private static void Confirm(string expected, params string[] replies)
+    {
+        int queries = 0;
+        int waits = 0;
+        string confirmed = Multipoint.ConfirmFixedConnection(() => replies[queries++], () =>
+        {
+            if (queries != 1) throw new InvalidOperationException("Wait must precede the retry.");
+            waits++;
+        });
+        if (confirmed != expected || queries != replies.Length || waits != replies.Length - 1)
+            throw new InvalidOperationException("Unexpected confirmation of " + string.Join(", ", replies));
     }
 
     private static void Expect(string scenario, Dictionary<string, string> states, string fixedEndpoint,

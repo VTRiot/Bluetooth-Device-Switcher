@@ -17,15 +17,17 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Bluetooth Device Switcher")]
 [assembly: System.Reflection.AssemblyProduct("Bluetooth Device Switcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.2")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.2.2")]
+[assembly: System.Reflection.AssemblyInformationalVersion(Btds.Program.ReleaseVersion)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace Btds
 {
     internal static class Program
     {
+        internal const string ReleaseVersion = "1.0.2";
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -266,8 +268,7 @@ namespace Btds
         internal MainWindow(bool startInTray)
         {
             SuspendLayout();
-            Version version = typeof(Program).Assembly.GetName().Version;
-            Text = "BTDS " + version.ToString(version.Build == 0 ? 2 : 3);
+            Text = "BTDS " + Program.ReleaseVersion;
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Yu Gothic UI", DashboardFontSize);
             MinimumSize = new Size(820, 520);
@@ -464,15 +465,16 @@ namespace Btds
             if (!config.HasTunnelAddress())
                 return config.Peers.Keys.ToDictionary(peer => peer, peer => "TAILSCALE_OFF");
             var probes = config.Peers.Keys.Select(peer => Task.Run(() =>
-            {
-                string status;
-                try { status = PeerLink.Request(config, peer, "STATUS", address); }
-                catch (PeerReplyException) { status = "REPLY_UNVERIFIED"; }
-                catch (IOException) { status = "NO_REPLY"; }
-                catch (SocketException) { status = "NO_REPLY"; }
-                return new KeyValuePair<string, string>(peer, status);
-            }));
+                new KeyValuePair<string, string>(peer, QueryPeerState(config, peer, address))));
             return (await Task.WhenAll(probes).ConfigureAwait(false)).ToDictionary(pair => pair.Key, pair => pair.Value);
+        }
+
+        private static string QueryPeerState(PeerConfig config, string peer, string address)
+        {
+            try { return PeerLink.Request(config, peer, "STATUS", address); }
+            catch (PeerReplyException) { return "REPLY_UNVERIFIED"; }
+            catch (IOException) { return "NO_REPLY"; }
+            catch (SocketException) { return "NO_REPLY"; }
         }
 
         private string ReadPeerStatus(string address)
@@ -632,6 +634,7 @@ namespace Btds
             IProgress<Tuple<int, string>> progress = stage;
             status.Text = "切替を開始しました…";
             string outcome = "UNAVAILABLE";
+            string fixedState = null;
             try
             {
                 outcome = await Task.Run(async () =>
@@ -640,7 +643,16 @@ namespace Btds
                     BluetoothDevice current = PeerHandoff.FindPaired(device.Address);
                     if (current == null) return "UNREGISTERED";
                     if (fixedEndpoint.Length != 0)
-                        return await TakeMultipoint(config, address, fixedEndpoint, connector, progress).ConfigureAwait(false);
+                    {
+                        string localResult = await TakeMultipoint(config, address, fixedEndpoint, connector, progress).ConfigureAwait(false);
+                        if ((localResult == "ROUTED" || localResult == "LINK_ONLY") && fixedEndpoint != Multipoint.Local)
+                        {
+                            progress.Report(Tuple.Create(3, "固定端末の接続を確認しています"));
+                            fixedState = Multipoint.ConfirmFixedConnection(
+                                () => QueryPeerState(config, fixedEndpoint, address), () => Thread.Sleep(1000));
+                        }
+                        return localResult;
+                    }
                     if (!current.Connected)
                     {
                         if (config != null)
@@ -695,15 +707,23 @@ namespace Btds
                 : outcome == "WINDOWS_QUERY_FAILED" ? "Windows の Bluetooth または音声状態を取得できませんでした。"
                 : outcome == "MULTIPLE_OWNERS" ? "複数の端末で接続中です。使わない端末から機器を切断してください。"
                 : outcome == "MULTIPOINT_BLOCKED" ? "接続を残す端末または空き枠を確認できません。参加端末の BTDS、Bluetooth、固定設定を確認してください。"
-                : outcome == "FIXED_UNVERIFIED" ? "この PC は接続しましたが、固定端末の接続を確認できませんでした。"
                 : outcome == "FIXED" ? "切替元は接続を残す端末に設定されています。"
                 : outcome == "OWNER_UNKNOWN" ? "接続先を確認できません。登録端末の BTDS と Tailscale を確認してください。"
                 : outcome == "SOURCE_NOT_RELEASED" || outcome == "PEER_UNAVAILABLE"
                     ? "切替元の解放を確認できませんでした。相手の BTDS と Tailscale を確認してください。"
                 : "切替を確認できませんでした。切替元の BTDS、Tailscale と機器の状態を確認してください。";
             string title = outcome == "LINK_ONLY" ? "出力先の確認が必要です" : "切替を確認できませんでした";
+            bool fixedWarning = fixedState != null && fixedState != Multipoint.FixedConnected;
+            if (fixedWarning)
+            {
+                result += fixedState == Multipoint.FixedDisconnected
+                    ? "\n固定端末の Bluetooth 接続が切れています。"
+                    : "\n固定端末の Bluetooth 接続状態を取得できませんでした。";
+                if (outcome == "ROUTED")
+                    title = fixedState == Multipoint.FixedDisconnected ? "固定端末が切断されました" : "固定端末の状態を確認できませんでした";
+            }
             if (outcome == "LINK_ONLY") dialog.OfferSoundSettings(OpenSoundSettings);
-            dialog.Complete(title, result, outcome == "ROUTED");
+            dialog.Complete(title, result, outcome == "ROUTED" && !fixedWarning);
             await RefreshDevices();
             if (IsDisposed) return;
             soundSettings.Visible = outcome == "LINK_ONLY";
@@ -721,7 +741,7 @@ namespace Btds
             var states = await QueryStates(config, address).ConfigureAwait(false);
             string source;
             if (!Multipoint.TryPlan(states, fixedEndpoint, out source)) return "MULTIPOINT_BLOCKED";
-            string result = PeerHandoff.ConnectAfterRelease(address, connector, () =>
+            return PeerHandoff.ConnectAfterRelease(address, connector, () =>
             {
                 if (source != null)
                 {
@@ -737,14 +757,6 @@ namespace Btds
                 progress.Report(Tuple.Create(2, "この PC の Bluetooth 接続と音声出力先を確認しています"));
                 return "RELEASED";
             });
-            if ((result == "ROUTED" || result == "LINK_ONLY") && fixedEndpoint != Multipoint.Local)
-            {
-                var latest = await QueryStates(config, address).ConfigureAwait(false);
-                string state;
-                if (!latest.TryGetValue(fixedEndpoint, out state) || state != Multipoint.FixedConnected)
-                    return "FIXED_UNVERIFIED";
-            }
-            return result;
         }
 
         private async Task DropDevice()

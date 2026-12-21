@@ -1,14 +1,15 @@
 #ifndef BuildDir
   #define BuildDir "..\build"
 #endif
-#define AppVersion "1.0.1"
+#define AppVersion "1.0.2"
+#define FileVersion "1.0.2.2"
 
 [Setup]
 AppId=BTDS.BluetoothDeviceSwitcher
 AppName=Bluetooth Device Switcher
 AppVersion={#AppVersion}
-VersionInfoVersion={#AppVersion}
-VersionInfoProductVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\BTDS
 DefaultGroupName=BTDS
 PrivilegesRequired=lowest

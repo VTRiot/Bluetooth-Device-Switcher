@@ -1,10 +1,12 @@
 package com.btds.probe;
 
 import java.util.Map;
+import java.util.function.Supplier;
 
 final class Multipoint {
     static final String LOCAL = "LOCAL";
     static final String FIXED_CONNECTED = "FIXED_CONNECTED";
+    static final String FIXED_DISCONNECTED = "FIXED_DISCONNECTED";
 
     record Plan(boolean ready, String source) { }
 
@@ -21,6 +23,13 @@ final class Multipoint {
         if (fixedEndpoint.isEmpty()) return state;
         if (!state.equals("CONNECTED") && !state.equals("DISCONNECTED")) return state;
         return (fixedEndpoint.equals(LOCAL) ? "FIXED_" : "MP_") + state;
+    }
+
+    static String confirmFixedConnection(Supplier<String> query, Runnable waitBeforeRetry) {
+        String state = query.get();
+        if (FIXED_CONNECTED.equals(state)) return state;
+        waitBeforeRetry.run();
+        return query.get();
     }
 
     static Plan plan(Map<String, String> states, String fixedEndpoint) {

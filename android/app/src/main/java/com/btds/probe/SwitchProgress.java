@@ -72,6 +72,10 @@ final class SwitchProgress {
     }
 
     void finish(boolean success, String message) {
+        finish(success, message, "切替を確認できませんでした");
+    }
+
+    void finish(boolean success, String message, String warningTitle) {
         if (!running) return;
         running = false;
         handler.removeCallbacks(clock);
@@ -82,7 +86,7 @@ final class SwitchProgress {
         }
         showElapsed();
         estimate.setVisibility(View.GONE);
-        dialog.setTitle("切替を確認できませんでした");
+        dialog.setTitle(warningTitle);
         stage.setText(message);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
         dialog.setCancelable(true);

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -6,6 +7,7 @@ namespace Btds
     internal static class Multipoint
     {
         internal const string FixedConnected = "FIXED_CONNECTED";
+        internal const string FixedDisconnected = "FIXED_DISCONNECTED";
         internal const string Local = "LOCAL";
         internal const string Off = "OFF";
 
@@ -31,6 +33,14 @@ namespace Btds
             if (string.IsNullOrEmpty(fixedEndpoint)) return state;
             if (state != "CONNECTED" && state != "DISCONNECTED") return state;
             return (fixedEndpoint == Local ? "FIXED_" : "MP_") + state;
+        }
+
+        internal static string ConfirmFixedConnection(Func<string> query, Action waitBeforeRetry)
+        {
+            string state = query();
+            if (state == FixedConnected) return state;
+            waitBeforeRetry();
+            return query();
         }
 
         internal static bool TryPlan(Dictionary<string, string> states, string fixedEndpoint, out string source)

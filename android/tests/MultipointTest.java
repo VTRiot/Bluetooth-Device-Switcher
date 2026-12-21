@@ -20,6 +20,25 @@ public final class MultipointTest {
             throw new AssertionError("Unexpected BTDS status");
         }
         System.out.println("Multipoint: 9 plans and 3 status checks passed.");
+        confirm("FIXED_CONNECTED", "FIXED_CONNECTED");
+        confirm("FIXED_CONNECTED", "FIXED_DISCONNECTED", "FIXED_CONNECTED");
+        confirm("FIXED_CONNECTED", "NO_REPLY", "FIXED_CONNECTED");
+        confirm("FIXED_DISCONNECTED", "FIXED_DISCONNECTED", "FIXED_DISCONNECTED");
+        confirm("NO_REPLY", "FIXED_DISCONNECTED", "NO_REPLY");
+        confirm("NO_REPLY", "NO_REPLY", "NO_REPLY");
+        System.out.println("Multipoint: 6 post-connect confirmation checks passed.");
+    }
+
+    private static void confirm(String expected, String... replies) {
+        var remaining = new java.util.ArrayDeque<>(java.util.List.of(replies));
+        var waits = new java.util.concurrent.atomic.AtomicInteger();
+        String confirmed = Multipoint.confirmFixedConnection(remaining::remove, () -> {
+            if (remaining.size() != replies.length - 1) throw new AssertionError("Wait must precede the retry.");
+            waits.incrementAndGet();
+        });
+        if (!expected.equals(confirmed) || !remaining.isEmpty() || waits.get() != replies.length - 1) {
+            throw new AssertionError("Unexpected confirmation of " + String.join(", ", replies));
+        }
     }
 
     private static void expect(String scenario, Map<String, String> states, String fixed,
