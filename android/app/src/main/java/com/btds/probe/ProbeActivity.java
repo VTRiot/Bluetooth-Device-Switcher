@@ -80,6 +80,8 @@ public final class ProbeActivity extends Activity {
     private static final int READ_INVITE = 204;
     private static final int WRITE_INVITE = 205;
     private static final int PICK_INVITE_FOLDER = 206;
+    private static final int READ_SHARE = 207;
+    private String pendingShare;
     private static final String INVITE_FOLDER_KEY = "taildrop_invite_folder";
     private boolean checkInviteFolderOnResume;
     private boolean skipInviteFolderScanOnce;
@@ -134,7 +136,8 @@ public final class ProbeActivity extends Activity {
     private Operation operation;
     private ReleaseOperation releaseOperation;
     private PeerLink.Config peers;
-    private PeerLink.Listener peerListener;
+    private ShareSession sharing;
+    private java.io.Closeable peerListener;
     private boolean requestingPeer;
     private SwitchProgress switchProgress;
     private record Reservation(String peer, long ends) { }
@@ -279,7 +282,7 @@ public final class ProbeActivity extends Activity {
         setContentView(screen);
     }
 
-    private int dp(int value) {
+    int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
@@ -351,6 +354,11 @@ public final class ProbeActivity extends Activity {
         startPeerListener();
         refreshOwners();
         handler.postDelayed(refreshIdleState, 1_000);
+        if (pendingShare != null) {
+            String code = pendingShare;
+            pendingShare = null;
+            openShare(code);
+        }
         if (!skipInviteFolderScanOnce) checkInviteFolder(checkInviteFolderOnResume);
         skipInviteFolderScanOnce = false;
         checkInviteFolderOnResume = false;
@@ -400,7 +408,8 @@ public final class ProbeActivity extends Activity {
         PopupMenu popup = new PopupMenu(this, anchor);
         boolean enabled = preferences.getBoolean(PeerReceiverService.BACKGROUND_KEY, true);
         popup.getMenu().add(0, 1, 0, "切替端末を追加・設定");
-        popup.getMenu().add(0, 2, 0, "登録済み端末を編集").setEnabled(peers != null);
+        popup.getMenu().add(0, 2, 0, "登録済み端末を編集").setEnabled(!preferences.getString(PEERS_KEY, "").isEmpty());
+        popup.getMenu().add(0, 9, 0, "共有を設定").setEnabled(isIdle() && !pinSettingsBusy);
         popup.getMenu().add(0, 7, 0, "切替元の電源が切れているとき")
                 .setEnabled(canConnectLocally(selectedDevice()));
         popup.getMenu().add(0, 3, 0, "外観");
@@ -419,6 +428,7 @@ public final class ProbeActivity extends Activity {
                 case 6 -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
                 case 7 -> confirmLocalConnection(selectedDevice());
                 case 8 -> configureMultipoint();
+                case 9 -> openShare(null);
                 default -> { return false; }
             }
             return true;
@@ -436,7 +446,10 @@ public final class ProbeActivity extends Activity {
     private void configureMultipoint() {
         BluetoothDevice device = selectedDevice();
         if (!isIdle() || device == null) return;
-        PeerLink.Config config = peers;
+        if (sharing != null) {
+            try { sharing.openList(); } catch (IOException ignored) { }
+        }
+        PeerLink.Config config = peers == null ? null : peers.select(deviceAddress(device));
         var addresses = new java.util.ArrayList<String>();
         var names = new java.util.ArrayList<String>();
         addresses.add("");
@@ -452,15 +465,18 @@ public final class ProbeActivity extends Activity {
                 .setSingleChoiceItems(names.toArray(new String[0]), selected[0], (list, index) -> selected[0] = index)
                 .setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (dialog, which) -> {
-                    if (selected[0] < 0 || !isIdle() || config != peers || !device.equals(selectedDevice())) return;
+                    if (selected[0] < 0 || !isIdle() || (config == null ? peers != null : config.source != peers) || !device.equals(selectedDevice())) return;
                     setFixedEndpoint(addresses.get(selected[0]));
                 })
                 .show();
     }
 
     private void setFixedEndpoint(String endpoint) {
-        var config = peers;
         var device = selectedDevice();
+        if (sharing != null) {
+            try { peers = sharing.configuration(); } catch (IOException failed) { return; }
+        }
+        var config = peers == null || device == null ? peers : peers.select(deviceAddress(device));
         if (!isIdle() || pinSettingsBusy || config == null || device == null || !hasVpnAddress(config.local)) {
             Toast.makeText(this, "切替端末と Tailscale の接続を確認してください。", Toast.LENGTH_SHORT).show();
             return;
@@ -471,13 +487,19 @@ public final class ProbeActivity extends Activity {
         new Thread(() -> {
             String result = FixedEndpointSync.change(config, preferences, handler, deviceAddress(device), endpoint,
                     this::bluetoothBusy);
+            String report = "PIN_SAVED".equals(result)
+                    ? FixedEndpointSync.report(config, preferences, deviceAddress(device), endpoint)
+                    : "固定先を保存できませんでした。一部の端末だけ設定が変わっている可能性があります。\n"
+                        + "機器の登録と Tailscale の接続を確認し、「共有を設定」で端末の登録をそろえてください。";
             handler.post(() -> {
                 if (destroyed) return;
                 pinSettingsBusy = false;
+                if (sharing != null && !"PIN_SAVED".equals(result)) {
+                    try { sharing.trigger(); } catch (IOException ignored) { }
+                }
                 shownLocalOwner = null;
-                Toast.makeText(this, "PIN_SAVED".equals(result) ? "固定端末の指定を保存しました。"
-                        : "固定端末の指定を全台に確認できません。参加端末の試用版と Tailscale の接続を確認してください。",
-                        Toast.LENGTH_LONG).show();
+                if (resumed) showInviteMessage("接続を残す端末", report);
+                else observationView.setText(report);
                 refreshOwners();
             });
         }, "BTDS fixed endpoint").start();
@@ -589,8 +611,15 @@ public final class ProbeActivity extends Activity {
 
     private void refreshOwners() {
         if (!resumed) return;
-        PeerLink.Config config = peers;
+        if (sharing != null && ShareStore.displayAddress == null) {
+            try {
+                var latest = sharing.configuration();
+                if (peers == null || latest == null || !peers.labels.equals(latest.labels) || !peers.local.equals(latest.local))
+                    peers = latest;
+            } catch (IOException error) { return; }
+        }
         BluetoothDevice device = selectedDevice();
+        PeerLink.Config config = peers;
         boolean configChanged = config != ownerConfig;
         boolean selectionChanged = configChanged || !java.util.Objects.equals(device, ownerDevice);
         if (!selectionChanged && ownersLoading) return;
@@ -612,9 +641,10 @@ public final class ProbeActivity extends Activity {
         if (!ownersLoading) return;
         String address = deviceAddress(device);
         var requests = new ArrayList<CompletableFuture<OwnerState>>();
-        for (String peer : config.peers.keySet()) {
+        var selected = config.select(address);
+        for (String peer : selected.peers.keySet()) {
             String previousKind = ownerKinds.get(peer);
-            requests.add(CompletableFuture.supplyAsync(() -> queryOwner(config, peer, address, previousKind)));
+            requests.add(CompletableFuture.supplyAsync(() -> queryOwner(selected, peer, address, previousKind)));
         }
         CompletableFuture.allOf(requests.toArray(new CompletableFuture<?>[0])).thenRun(() -> handler.post(() -> {
             if (destroyed || query != ownerQuery) return;
@@ -651,9 +681,11 @@ public final class ProbeActivity extends Activity {
 
     private void showManagePeers() {
         if (peers == null) return;
-        String[] addresses = peers.peers.keySet().toArray(new String[0]);
-        String[] names = peers.labels.values().toArray(new String[0]);
         String before = preferences.getString(PEERS_KEY, "");
+        if (before.isEmpty()) return;
+        var manual = new PeerLink.Config(before);
+        String[] addresses = manual.peers.keySet().toArray(new String[0]);
+        String[] names = manual.labels.values().toArray(new String[0]);
         new AlertDialog.Builder(this).setTitle("登録済み端末を編集")
                 .setItems(names, (list, index) -> editPeer(addresses[index], names[index], before))
                 .setNegativeButton("閉じる", null).show();
@@ -744,6 +776,12 @@ public final class ProbeActivity extends Activity {
         Set<String> addresses = new HashSet<>(registeredAddresses());
         addresses.add(address);
         preferences.edit().putStringSet(REGISTERED_KEY, addresses).putString(SELECTED_KEY, address).apply();
+        if (sharing != null) {
+            try { ShareStore.updateSpeakers(preferences, true); }
+            catch (IOException | java.security.GeneralSecurityException failed) {
+                observationView.setText("共有の情報を保存できませんでした");
+            }
+        }
     }
 
     private void refreshRegisteredDevices(boolean loaded) {
@@ -942,6 +980,12 @@ public final class ProbeActivity extends Activity {
             case DISCONNECT_HFP -> AudioProfile.HFP;
             default -> null;
         };
+        if (profile != null && !current.valid.getAsBoolean()) {
+            releaseOperation = null;
+            current.result.complete("UNAVAILABLE");
+            renderState();
+            return;
+        }
         if (profile != null) {
             current.requests.append(profile.name()).append(" 切断要求 · ")
                     .append(requestProfileOperation(profile, "disconnect", current.device))
@@ -1121,7 +1165,13 @@ public final class ProbeActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == IntentIntegrator.REQUEST_CODE) {
+        if (request == READ_SHARE) {
+            var scan = IntentIntegrator.parseActivityResult(IntentIntegrator.REQUEST_CODE, result, data);
+            if (scan != null && scan.getContents() != null) {
+                pendingShare = scan.getContents();
+                skipInviteFolderScanOnce = true;
+            }
+        } else if (request == IntentIntegrator.REQUEST_CODE) {
             var scan = IntentIntegrator.parseActivityResult(request, result, data);
             if (scan == null || scan.getContents() == null) return;
             skipInviteFolderScanOnce = true;
@@ -1396,10 +1446,103 @@ public final class ProbeActivity extends Activity {
         }
     }
 
+    private void openShare(String code) {
+        var addresses = PeerReceiverService.vpnAddresses(this);
+        if (addresses.size() != 1 || !isIdle() || pinSettingsBusy) {
+            shareMessage("Tailscale の接続を確認し、切替が終わってから開いてください。");
+            return;
+        }
+        var dialog = new ShareDialog(this, addresses.iterator().next());
+        if (code == null) dialog.open();
+        else dialog.begin(code);
+    }
+
+    void shareMessage(String text) {
+        if (!destroyed) showInviteMessage("この端末をすべての端末で共有", text);
+    }
+
+    void scanShare() {
+        new IntentIntegrator(this).setRequestCode(READ_SHARE).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                .setCaptureActivity(PortraitQrActivity.class).setPrompt("共有 QR を枠に合わせてください")
+                .setOrientationLocked(false).setBeepEnabled(false).initiateScan();
+    }
+
+    ShareJoin startShare(String local, String code) throws IOException, java.security.GeneralSecurityException {
+        var current = sharing == null ? null : sharing.snapshot();
+        String name = current == null ? Build.MODEL.trim() : current.group.status.get(current.self).name;
+        return beginShare(local, name, code, ShareStore.speakers(preferences, local));
+    }
+
+    void finishShare() {
+        if (sharing != null) sharing.cancelJoin();
+        ShareStore.displayAddress = null;
+        if (!destroyed && resumed) {
+            startPeerListener();
+            refreshOwners();
+        }
+    }
+
+    ShareJoin beginShare(String local, String label, String code, Map<String,String> speakers)
+            throws IOException, java.security.GeneralSecurityException {
+        if (!hasVpnAddress(local)) throw new IOException();
+        var text = preferences.getString(PEERS_KEY, "");
+        var manual = text.isEmpty() ? null : new PeerLink.Config(text);
+        sharing = ShareStore.open(this, preferences, manual);
+        var address = ShareRecord.hex(java.net.InetAddress.getByName(local).getAddress());
+        sharing.openList();
+        var operation = sharing.beginJoin(address, 2, label, code, speakers);
+        if (code == null) {
+            var snapshot = sharing.latest().config(local, sharing::latest, peer -> null);
+            if (preferences.getBoolean(PeerReceiverService.BACKGROUND_KEY, true) && hasPermission()) {
+                ShareStore.displayAddress = local;
+                startForegroundService(new Intent(this, PeerReceiverService.class));
+            } else if (!(peerListener instanceof ShareServer)) {
+                attachShare(snapshot, sharing::latest, sharing::receive);
+            }
+        }
+        return operation;
+    }
+
+    ShareSession sharing() { return sharing; }
+
+    java.util.Collection<SharePeers.Row> shareRows() throws IOException, java.security.GeneralSecurityException {
+        if (sharing != null) return sharing.latest().list();
+        return new SharePeers(null, peers, Set.of()).list();
+    }
+
+    boolean exchangeShare(String local, boolean first) throws IOException, java.security.GeneralSecurityException {
+        return sharing.exchangeJoin(local, first);
+    }
+
+    void attachShare(PeerLink.Config snapshot, java.util.function.Supplier<SharePeers> latest,
+                     ShareServer.Share receive) throws IOException {
+        closePeerListener();
+        peers = snapshot;
+        var server = new ShareServer(new java.net.InetSocketAddress(snapshot.local, 47683), latest, receive,
+                this::releaseForPeer, this::statusForPeer,
+                (peer, address, command) -> FixedEndpointSync.receive(ShareSession.pinTable(snapshot, latest, address), preferences, handler,
+                        peer, address, command, this::bluetoothBusy), PeerReceiverService.deviceKind(this));
+        if (sharing != null) server.requested = sharing::speakerRequested;
+        peerListener = server;
+        refreshOwners();
+    }
+
     private void startPeerListener() {
         closePeerListener();
         String text = preferences.getString(PEERS_KEY, "");
         peers = text.isEmpty() ? null : new PeerLink.Config(text);
+        sharing = null;
+        try {
+            sharing = ShareStore.restore(this, preferences, peers);
+            if (sharing != null) {
+                ShareStore.updateSpeakers(preferences, false);
+                peers = sharing.configuration();
+                sharing.trigger();
+            }
+        } catch (IOException | java.security.GeneralSecurityException invalid) {
+            observationView.setText("共有の情報を読めません。QR で加わり直してください");
+            peers = null;
+        }
         boolean background = preferences.getBoolean(PeerReceiverService.BACKGROUND_KEY, true);
         connect.setText(peers == null ? "このスマホで接続を試す" : "このスマホで使う");
         if (peers == null) {
@@ -1416,6 +1559,11 @@ public final class ProbeActivity extends Activity {
         }
         try {
             var config = peers;
+            if (sharing != null && sharing.snapshot() != null) {
+                attachShare(config, sharing::latest, sharing::receive);
+                sharing.trigger();
+                return;
+            }
             peerListener = new PeerLink.Listener(config, this::releaseForPeer, this::statusForPeer,
                     PeerReceiverService.deviceKind(this),
                     (peer, address, command) -> FixedEndpointSync.receive(config, preferences, handler, peer, address,
@@ -1455,6 +1603,10 @@ public final class ProbeActivity extends Activity {
     }
 
     private String releaseForPeer(String peer, String address) {
+        return releaseForPeer(peer, address, () -> true);
+    }
+
+    private String releaseForPeer(String peer, String address, java.util.function.BooleanSupplier valid) {
         CompletableFuture<String> result = new CompletableFuture<>();
         handler.post(() -> {
             if (result.isDone() || destroyed || peerListener == null || !isIdle()) {
@@ -1481,6 +1633,7 @@ public final class ProbeActivity extends Activity {
             }
             reservations.put(address, new Reservation(peer, SystemClock.elapsedRealtime() + 30_000));
             releaseOperation = new ReleaseOperation(device, label(device), result);
+            releaseOperation.valid = valid;
             sampleRelease();
         });
         try { return result.get(17, TimeUnit.SECONDS); }
@@ -1497,8 +1650,11 @@ public final class ProbeActivity extends Activity {
     private void chooseSource() {
         Log.d("BTDS", "Take button pressed");
         BluetoothDevice device = selectedDevice();
-        PeerLink.Config config = peers;
         if (!isIdle() || device == null) return;
+        if (sharing != null) {
+            try { peers = sharing.configuration(); } catch (IOException failed) { return; }
+        }
+        PeerLink.Config config = peers == null ? null : peers.select(deviceAddress(device));
         String fixed = fixedEndpoint(device);
         if (!fixed.isEmpty()) {
             chooseMultipoint(config, device, fixed);
@@ -1574,7 +1730,8 @@ public final class ProbeActivity extends Activity {
         switchProgress.step(0, "固定端末と交代する端末の接続状態を確認しています");
         renderState();
         new Thread(() -> {
-            boolean ready = prepareMultipoint(config, address, fixed);
+            var blocked = new java.util.concurrent.atomic.AtomicReference<String>();
+            boolean ready = prepareMultipoint(config, address, fixed, blocked::set);
             handler.post(() -> {
                 if (destroyed) return;
                 requestingPeer = false;
@@ -1583,16 +1740,19 @@ public final class ProbeActivity extends Activity {
                     switchProgress.close();
                 } else if (canContinueSwitch(config, device)) {
                     if (ready) connectAfterLookup(device, "空き枠を確認しました。このスマホに接続しています");
-                    else finishSwitch(false, MULTIPOINT_BLOCKED);
+                    else finishSwitch(false, blocked.get() == null ? MULTIPOINT_BLOCKED :
+                            blocked.get() + " の固定設定を確認できません。「接続を残す端末」で設定を確認してください。");
                 }
                 renderState();
             });
         }, "BTDS multipoint switch").start();
     }
 
-    private boolean prepareMultipoint(PeerLink.Config config, String address, String fixed) {
-        if (!FixedEndpointSync.verify(config, address, fixed)) return false;
-        Multipoint.Plan plan = Multipoint.plan(queryMultipointStates(config, address), fixed);
+    private boolean prepareMultipoint(PeerLink.Config config, String address, String fixed,
+                                      java.util.function.Consumer<String> blockedPeer) {
+        var session = sharing;
+        if (!FixedEndpointSync.verify(session, config, address, fixed, blockedPeer)) return false;
+        Multipoint.Plan plan = ShareSession.chooseSource(session, queryMultipointStates(config, address), fixed);
         if (!plan.ready() || destroyed || !resumed) return false;
         if (plan.source() != null) {
             handler.post(() -> {
@@ -1604,8 +1764,8 @@ public final class ProbeActivity extends Activity {
                 return false;
             }
         }
-        if (!FixedEndpointSync.verify(config, address, fixed)) return false;
-        Multipoint.Plan latest = Multipoint.plan(queryMultipointStates(config, address), fixed);
+        if (!FixedEndpointSync.verify(session, config, address, fixed, blockedPeer)) return false;
+        Multipoint.Plan latest = ShareSession.chooseSource(session, queryMultipointStates(config, address), fixed);
         return latest.ready() && latest.source() == null;
     }
 
@@ -1629,7 +1789,7 @@ public final class ProbeActivity extends Activity {
                 .toArray(String[]::new);
         var dialog = new AlertDialog.Builder(this).setTitle(title)
                 .setItems(choices, (unused, index) -> {
-                    if (!resumed || !isIdle() || config != peers || !device.equals(selectedDevice())) return;
+                    if (!resumed || !isIdle() || config.source != peers || !device.equals(selectedDevice())) return;
                     String peer = source.candidates().get(index);
                     if ("UNREGISTERED".equals(states.get(peer))) {
                         showInviteMessage("切替元の BTDS にもこの機器を登録してください。");
@@ -1643,7 +1803,7 @@ public final class ProbeActivity extends Activity {
     }
 
     private boolean canContinueSwitch(PeerLink.Config config, BluetoothDevice device) {
-        if (config != peers || !device.equals(selectedDevice())) {
+        if (config.source != peers || !device.equals(selectedDevice())) {
             finishSwitch(false, "選んだ機器または切替端末が変わりました。選び直してください。");
             return false;
         }
@@ -1748,8 +1908,8 @@ public final class ProbeActivity extends Activity {
             finishSwitch(true, message);
             return;
         }
-        PeerLink.Config config = peers;
         String address = deviceAddress(device);
+        PeerLink.Config config = peers == null ? null : peers.select(address);
         requestingPeer = true;
         switchProgress.step(2, "固定端末の接続が維持されているか確認しています");
         new Thread(() -> {
@@ -1929,6 +2089,7 @@ public final class ProbeActivity extends Activity {
         final String label;
         final long started = SystemClock.elapsedRealtime();
         final AudioRelease sequence = new AudioRelease();
+        java.util.function.BooleanSupplier valid = () -> true;
         final StringBuilder requests = new StringBuilder();
         final CompletableFuture<String> result;
 

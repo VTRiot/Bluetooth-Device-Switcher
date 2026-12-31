@@ -56,7 +56,10 @@ public final class PeerReceiverService extends Service {
     private BluetoothAdapter adapter;
     private ConnectivityManager network;
     private SharedPreferences preferences;
-    private PeerLink.Listener listener;
+    private java.io.Closeable listener;
+    private final android.content.BroadcastReceiver wake = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { reconcile(); }
+    };
     private String activeConfig;
     private boolean stopped;
     private boolean monitoring;
@@ -85,6 +88,7 @@ public final class PeerReceiverService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         preferences = getSharedPreferences("btds_devices", MODE_PRIVATE);
+        registerReceiver(wake, new android.content.IntentFilter(Intent.ACTION_SCREEN_ON));
         adapter = getSystemService(BluetoothManager.class).getAdapter();
         network = getSystemService(ConnectivityManager.class);
         getSystemService(NotificationManager.class).createNotificationChannel(
@@ -117,6 +121,7 @@ public final class PeerReceiverService extends Service {
 
     @Override public void onDestroy() {
         stopped = true;
+        unregisterReceiver(wake);
         closeListener();
         receiverStatus = CHECKING;
         if (monitoring) network.unregisterNetworkCallback(vpnChanges);
@@ -155,13 +160,46 @@ public final class PeerReceiverService extends Service {
         return addresses;
     }
 
+    void attachShare(PeerLink.Config snapshot, java.util.function.Supplier<SharePeers> latest,
+                     ShareServer.Share receive) throws IOException {
+        closeListener();
+        var server = new ShareServer(new java.net.InetSocketAddress(snapshot.local, 47683), latest, receive,
+                this::release, this::status, (peer, address, command) -> FixedEndpointSync.receive(
+                        ShareSession.pinTable(snapshot, latest, address), preferences, handler, peer, address, command,
+                        () -> stopped || remoteBusy || localBusy), deviceKind(this));
+        server.requested = ShareStore::speakerRequested;
+        listener = server;
+        showReceiverStatus(READY);
+    }
+
     private void reconcile() {
         if (stopped) return;
         String text = preferences.getString("peer_configuration", "");
         PeerLink.Config config;
         try {
-            config = new PeerLink.Config(text);
-        } catch (IllegalArgumentException invalid) {
+            var manual = text.isEmpty() ? null : new PeerLink.Config(text);
+            var session = ShareStore.displaying();
+            if (session != null) {
+                String local = ShareStore.displayAddress;
+                if (local == null || !hasVpnAddress(this, local)) { closeListener(); return; }
+                if (!(listener instanceof ShareServer) || !(text + "|" + local).equals(activeConfig)) {
+                    attachShare(session.latest().config(local, session::latest, peer -> null), session::latest, session::receive);
+                    activeConfig = text + "|" + local;
+                }
+                return;
+            }
+            session = ShareStore.restore(this, preferences, manual);
+            config = session == null ? manual : session.configuration();
+            if (config == null) { closeListener(); return; }
+            if (session != null && session.snapshot() != null) {
+                if (listener != null && (text + "|" + config.local).equals(activeConfig)) { session.trigger(); return; }
+                if (!hasVpnAddress(this, config.local)) { closeListener(); return; }
+                attachShare(config, session::latest, session::receive);
+                activeConfig = text + "|" + config.local;
+                session.trigger();
+                return;
+            }
+        } catch (IllegalArgumentException | IOException | java.security.GeneralSecurityException invalid) {
             closeListener();
             showReceiverStatus("BTDS の切替端末の設定を確認してください");
             return;
@@ -232,6 +270,10 @@ public final class PeerReceiverService extends Service {
     }
 
     private String release(String peer, String address) {
+        return release(peer, address, () -> true);
+    }
+
+    private String release(String peer, String address, java.util.function.BooleanSupplier valid) {
         CompletableFuture<String> result = new CompletableFuture<>();
         handler.post(() -> {
             if (result.isDone() || stopped || listener == null || localBusy || remoteBusy
@@ -257,7 +299,7 @@ public final class PeerReceiverService extends Service {
             reservations.put(address, new Reservation(peer, SystemClock.elapsedRealtime() + 30_000));
             remoteBusy = true;
             activeRelease = result;
-            sample(device, new AudioRelease(), SystemClock.elapsedRealtime(), result);
+            sample(device, new AudioRelease(), SystemClock.elapsedRealtime(), result, valid);
         });
         return await(result, 17_000);
     }
@@ -270,7 +312,8 @@ public final class PeerReceiverService extends Service {
         return "UNAVAILABLE";
     }
 
-    private void sample(BluetoothDevice device, AudioRelease release, long start, CompletableFuture<String> result) {
+    private void sample(BluetoothDevice device, AudioRelease release, long start, CompletableFuture<String> result,
+                        java.util.function.BooleanSupplier valid) {
         AudioRelease.Step step = release.observe(state(BluetoothProfile.A2DP, device),
                 state(BluetoothProfile.HEADSET, device), SystemClock.elapsedRealtime() - start);
         if (step == AudioRelease.Step.RELEASED || step == AudioRelease.Step.TIMED_OUT || result.isDone()) {
@@ -279,9 +322,16 @@ public final class PeerReceiverService extends Service {
             result.complete(step == AudioRelease.Step.RELEASED ? "RELEASED" : "UNAVAILABLE");
             return;
         }
+        if ((step == AudioRelease.Step.DISCONNECT_A2DP || step == AudioRelease.Step.DISCONNECT_HFP)
+                && !valid.getAsBoolean()) {
+            activeRelease = null;
+            remoteBusy = false;
+            result.complete("UNAVAILABLE");
+            return;
+        }
         if (step == AudioRelease.Step.DISCONNECT_A2DP) disconnect(BluetoothProfile.A2DP, BluetoothA2dp.class, device);
         if (step == AudioRelease.Step.DISCONNECT_HFP) disconnect(BluetoothProfile.HEADSET, BluetoothHeadset.class, device);
-        handler.postDelayed(() -> sample(device, release, start, result), 200);
+        handler.postDelayed(() -> sample(device, release, start, result, valid), 200);
     }
 
     private void disconnect(int id, Class<?> api, BluetoothDevice device) {

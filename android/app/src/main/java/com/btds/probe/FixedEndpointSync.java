@@ -30,9 +30,31 @@ final class FixedEndpointSync {
                 : request(config, coordinator, "SET", address, target);
     }
 
-    static boolean verify(PeerLink.Config config, String address, String endpoint) {
-        String target = Multipoint.LOCAL.equals(endpoint) ? config.local : endpoint;
-        return requestGroup(config, config.peers.keySet(), "VERIFY", address, target);
+    static String report(PeerLink.Config config, SharedPreferences preferences, String address, String endpoint) {
+        String target = endpoint.isEmpty() ? OFF : Multipoint.LOCAL.equals(endpoint) ? config.local : endpoint;
+        var checks = new java.util.LinkedHashMap<String, CompletableFuture<String>>();
+        for (var peer : config.peers.keySet())
+            checks.put(peer, CompletableFuture.supplyAsync(() -> request(config, peer, "VERIFY", address, target)));
+        var confirmed = new ArrayList<String>();
+        var failed = new ArrayList<String>();
+        (preferences.getString(Multipoint.key(address), "").equals(endpoint) ? confirmed : failed).add("この端末");
+        checks.forEach((peer, reply) -> (READY.equals(reply.join()) ? confirmed : failed).add(config.labels.get(peer)));
+        return "確認した端末　" + String.join("、", confirmed)
+                + (failed.isEmpty() ? "" : "\n確認できなかった端末　" + String.join("、", failed))
+                + "\nこの一覧にない端末への反映は確認できていません。";
+    }
+
+    static boolean verify(ShareSession session, PeerLink.Config config, String address, String endpoint,
+                          java.util.function.Consumer<String> failed) {
+        try {
+            return ShareSession.verifyFixed(session, config, endpoint, (peer, command) -> {
+                String reply;
+                try { reply = PeerLink.request(config, peer, command, address); }
+                catch (IOException unavailable) { reply = "UNAVAILABLE"; }
+                if (!READY.equals(reply)) failed.accept(config.labels.get(peer));
+                return reply;
+            });
+        } catch (IOException unavailable) { return false; }
     }
 
     static String receive(PeerLink.Config config, SharedPreferences preferences, Handler handler,
@@ -109,7 +131,10 @@ final class FixedEndpointSync {
     }
 
     private static boolean save(SharedPreferences preferences, String address, String endpoint) {
-        return preferences.edit().putString(Multipoint.key(address), endpoint).commit();
+        if (!preferences.edit().putString(Multipoint.key(address), endpoint).commit()) return false;
+        try { ShareStore.updateSpeakers(preferences, false); }
+        catch (IOException | java.security.GeneralSecurityException failed) { return false; }
+        return true;
     }
 
     private static String onMain(Handler handler, Supplier<String> operation) {

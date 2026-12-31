@@ -17,8 +17,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Bluetooth Device Switcher")]
 [assembly: System.Reflection.AssemblyProduct("Bluetooth Device Switcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.2")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.2")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 [assembly: System.Reflection.AssemblyInformationalVersion(Btds.Program.ReleaseVersion)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
@@ -26,7 +26,7 @@ namespace Btds
 {
     internal static class Program
     {
-        internal const string ReleaseVersion = "1.0.2";
+        internal const string ReleaseVersion = "1.2.0";
 
         [STAThread]
         private static int Main(string[] args)
@@ -106,7 +106,53 @@ namespace Btds
         private readonly Dictionary<ulong, Tuple<string, DateTime>> reservations
             = new Dictionary<ulong, Tuple<string, DateTime>>();
         private PeerConfig peers;
-        private PeerLink peerLink;
+        private ShareSession sharing;
+
+        private PeerConfig RestoreSharing(PeerConfig manual, bool opening = false)
+        {
+            var store = new ShareStore(System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BTDS"));
+            string[] rows;
+            using (var options = Registry.CurrentUser.OpenSubKey(OptionsKey))
+                rows = options == null ? null : options.GetValue("ShareMarks") as string[];
+            if (!opening && !store.Exists && rows == null) return manual;
+            rows = rows ?? new string[0];
+            try
+            {
+                sharing = new ShareSession(store, manual, rows, marks =>
+                {
+                    using (var options = Registry.CurrentUser.CreateSubKey(OptionsKey))
+                        options.SetValue("ShareMarks", marks.ToArray(), RegistryValueKind.MultiString);
+                });
+                sharing.StoreFixed = (speaker, value) =>
+                {
+                    var ip = new System.Net.IPAddress(PeerLink.Decode(value)).ToString();
+                    var local = sharing.Configuration().Local;
+                    SaveFixedEndpoint(speaker, value == "00000000" ? "" : ip == local ? Multipoint.Local : ip);
+                };
+                if (sharing.Snapshot != null)
+                {
+                    var addresses = PeerConfig.TunnelAddresses().Take(2).ToArray();
+                    if (addresses.Length == 1) sharing.ChangeAddress(addresses[0]);
+                }
+                if (sharing.Receipt != null) sharing.Trigger();
+                if (opening || sharing.Snapshot != null)
+                {
+                    sharing.autoSync = true;
+                    return sharing.Configuration();
+                }
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is InvalidDataException || error is CryptographicException)) throw;
+                status.Text = "共有の情報を読めません。QR で加わり直してください";
+            }
+            sharing = null;
+            if (manual == null) return null;
+            var fallback = new SharePeers(null, manual, new ShareMarks(rows).Blocked());
+            return fallback.Config(manual.Local, () => fallback, peer => null);
+        }
+        private IDisposable peerLink;
         private bool switching;
         private volatile string multipointSwitchAddress;
         private volatile string pinSyncAddress;
@@ -123,6 +169,12 @@ namespace Btds
             var device = registeredList.SelectedItem as BluetoothDevice;
             if (device == null || switching) return;
             string address = DeviceKey(device);
+            if (sharing != null)
+            {
+                sharing.OpenList();
+                var current = sharing.Configuration();
+                if (current != null) UpdateSharedList(current);
+            }
             var choices = new List<PeerEndpoint>
             {
                 new PeerEndpoint { Address = "", Label = "オフ" },
@@ -161,9 +213,10 @@ namespace Btds
         private async Task SetFixedEndpoint(string endpoint)
         {
             var device = registeredList.SelectedItem as BluetoothDevice;
-            var config = peers;
+            var config = sharing == null ? peers : sharing.Configuration();
             if (device == null || config == null || !config.HasTunnelAddress() || switching || pinSettingsBusy) return;
             string address = DeviceKey(device);
+            config = config.Select(address);
             string target = endpoint == Multipoint.Local ? config.Local : endpoint.Length == 0 ? Multipoint.Off : endpoint;
             string coordinator = Multipoint.Coordinator(config);
             pinSettingsBusy = true;
@@ -172,14 +225,30 @@ namespace Btds
             string result;
             try
             {
-                result = await Task.Run(() => coordinator == config.Local
-                    ? ApplyFixedToGroup(config, address, target)
-                    : RequestPin(config, coordinator, "SET", address, target));
+                result = await Task.Run(() =>
+                {
+                    string saved = coordinator == config.Local
+                        ? ApplyFixedToGroup(config, address, target)
+                        : RequestPin(config, coordinator, "SET", address, target);
+                    if (saved != "PIN_SAVED") return saved;
+                    var checks = config.Peers.Keys.ToDictionary(peer => peer, peer => Task.Run(() =>
+                        RequestPin(config, peer, "VERIFY", address, target)));
+                    Task.WhenAll(checks.Values).GetAwaiter().GetResult();
+                    var verified = checks.Where(pair => pair.Value.Result == "PIN_READY").Select(pair => config.Labels[pair.Key]).ToList();
+                    var failed = checks.Where(pair => pair.Value.Result != "PIN_READY").Select(pair => config.Labels[pair.Key]).ToList();
+                    (FixedEndpoint(address) == LocalFixedValue(config, target) ? verified : failed).Insert(0, "この PC");
+                    return "確認した端末　" + string.Join("、", verified) +
+                        (failed.Count == 0 ? "" : "\n確認できなかった端末　" + string.Join("、", failed)) +
+                        "\nこの一覧にない端末への反映は確認できていません。";
+                });
             }
             finally { pinSettingsBusy = false; }
             if (IsDisposed) return;
-            status.Text = result == "PIN_SAVED" ? "固定端末の指定を保存しました。"
-                : "固定端末の指定を全台に確認できません。参加端末の試用版と Tailscale の接続を確認してください。";
+            if (sharing != null) sharing.Trigger();
+            status.Text = result.StartsWith("確認した端末", StringComparison.Ordinal) ? result
+                : "固定先を保存できませんでした。一部の端末だけ設定が変わっている可能性があります。\n"
+                    + "機器の登録と Tailscale の接続を確認し、「共有を設定」で端末の登録をそろえてください。";
+            MessageBox.Show(this, status.Text, "接続を残す端末");
             UpdateActions();
             await RefreshOwners();
         }
@@ -199,7 +268,11 @@ namespace Btds
             try
             {
                 if (!IsRegisteredAddress(address)) return "UNREGISTERED";
-                if (action == "APPLY") SaveFixedEndpoint(address, LocalFixedValue(config, target));
+                if (action == "APPLY")
+                {
+                    SaveFixedEndpoint(address, LocalFixedValue(config, target));
+                    UpdateShareSpeakers(false);
+                }
                 return "PIN_READY";
             }
             finally { handoff.Release(); }
@@ -220,6 +293,7 @@ namespace Btds
                 if (!GroupPinRequest(config, recipients.Where(peer => peer != target), "APPLY", address, target))
                     return "UNAVAILABLE";
                 SaveFixedEndpoint(address, LocalFixedValue(config, target));
+                UpdateShareSpeakers(false);
                 return "PIN_SAVED";
             }
             finally
@@ -287,7 +361,15 @@ namespace Btds
             ownerRefresh.Tick += async delegate { await RefreshOwners(); };
             VisibleChanged += delegate { ownerRefresh.Enabled = Visible && !IsDisposed; };
             VisibleChanged += async delegate { if (Visible) await RefreshOwners(); };
-            Activated += delegate { ApplyTheme(); };
+            Activated += delegate
+            {
+                ApplyTheme();
+                if (sharing != null)
+                {
+                    sharing.OpenList();
+                    if (sharing.NeedsSave) status.Text = "共有の保存に失敗しました。再試行します。";
+                }
+            };
             AutoScaleDimensions = new SizeF(96, 96);
             ResumeLayout(false);
         }
@@ -299,6 +381,7 @@ namespace Btds
             {
                 tray.Visible = true;
                 NetworkChange.NetworkAddressChanged += PeerNetworkChanged;
+                Microsoft.Win32.SystemEvents.PowerModeChanged += SharePowerChanged;
                 StartPeerLink();
                 await RefreshDevices();
             }));
@@ -320,6 +403,7 @@ namespace Btds
             if (disposing)
             {
                 NetworkChange.NetworkAddressChanged -= PeerNetworkChanged;
+                Microsoft.Win32.SystemEvents.PowerModeChanged -= SharePowerChanged;
                 ownerRefresh.Stop();
                 if (peerLink != null) peerLink.Dispose();
                 preferences.Dispose();
@@ -432,9 +516,14 @@ namespace Btds
                     try { return PeerHandoff.FindPaired(device.Address); }
                     catch (Win32Exception) { return null; }
                 });
-                var states = await QueryStates(config, DeviceKey(device));
+                if (sharing != null)
+                {
+                    config = sharing.Configuration();
+                    if (config != null) UpdateSharedList(config);
+                }
+                var states = await QueryStates(config == null ? null : config.Select(DeviceKey(device)), DeviceKey(device));
                 BluetoothDevice latest = await connected;
-                if (IsDisposed || config != peers || device != registeredList.SelectedItem) return;
+                if (IsDisposed || sharing == null && config != peers || device != registeredList.SelectedItem) return;
                 if (latest != null)
                 {
                     device.Connected = latest.Connected;
@@ -544,6 +633,79 @@ namespace Btds
             StartPeerLink();
         }
 
+        internal ShareJoin BeginShare(string local, string label, string code, IDictionary<string, string> speakers)
+        {
+            var address = PeerConfig.TailAddress(local);
+            if (!PeerConfig.TunnelAddresses().Contains(address)) throw new IOException();
+            if (sharing == null)
+            {
+                string text = ReadPeerConfiguration();
+                RestoreSharing(text.Length == 0 ? null : new PeerConfig(text), true);
+            }
+            if (sharing == null) throw new IOException();
+            sharing.OpenList();
+            var operation = sharing.BeginJoin(ShareRecord.Hex(System.Net.IPAddress.Parse(address).GetAddressBytes()),
+                1, label, code, speakers);
+            if (code == null && !(peerLink is ShareServer))
+            {
+                var snapshot = sharing.Latest().Config(address, sharing.Latest, peer => null);
+                AttachShare(snapshot, sharing.Latest, sharing.Receive);
+            }
+            return operation;
+        }
+
+        internal bool ExchangeShare(string local, bool first)
+        {
+            return sharing.ExchangeJoin(local, first);
+        }
+
+        internal void AttachShare(PeerConfig snapshot, Func<SharePeers> latest,
+            Action<string, System.Net.Sockets.NetworkStream, string> receive)
+        {
+            if (peerLink != null) peerLink.Dispose();
+            peers = snapshot;
+            var server = new ShareServer(new System.Net.IPEndPoint(System.Net.IPAddress.Parse(snapshot.Local), 47683),
+                latest, receive, ReleaseForPeer, ReadPeerStatus,
+                (peer, address, command) => PinRequest(ShareSession.PinTable(snapshot, latest, address), peer, address, command));
+            if (sharing != null) server.Requested = sharing.SpeakerRequested;
+            peerLink = server;
+            UpdateActions();
+            ResetOwnerDisplay();
+        }
+
+        private Dictionary<string, string> ShareSpeakers(string local)
+        {
+            var localAddress = ShareRecord.Hex(System.Net.IPAddress.Parse(local).GetAddressBytes());
+            var speakers = new Dictionary<string,string>();
+            using (var key = Registry.CurrentUser.OpenSubKey(OptionsKey + @"\Devices"))
+            {
+                if (key != null)
+                {
+                    foreach (var device in paired.Where(d => IsRegistered(key, d)))
+                    {
+                        var id = DeviceKey(device);
+                        var fixedTo = FixedEndpoint(id);
+                        speakers[id] = fixedTo == "" ? "00000000" : fixedTo == Multipoint.Local ? localAddress :
+                            ShareRecord.Hex(System.Net.IPAddress.Parse(fixedTo).GetAddressBytes());
+                    }
+                }
+            }
+            return speakers;
+        }
+
+        private void UpdateShareSpeakers(bool added)
+        {
+            if (sharing == null || sharing.Snapshot == null) return;
+            var current = sharing.Snapshot;
+            var own = current.Group.Status.ContainsKey(current.Self) ? current.Group.Status[current.Self] : current.Group.Joined[current.Self];
+            var speakers = ShareSpeakers(new System.Net.IPAddress(PeerLink.Decode(own.Address)).ToString());
+            if (added) sharing.CopyFixed(speakers, sharing.StoreFixed);
+            var currentStatus = sharing.Snapshot.Group.Status;
+            bool changed = !currentStatus.ContainsKey(current.Self) ||
+                !currentStatus[current.Self].Speakers.OrderBy(x => x.Key).SequenceEqual(speakers.OrderBy(x => x.Key));
+            if (changed) sharing.Publish(own.Address, own.Device, own.Name, speakers, sharing.Clock(), true);
+        }
+
         private void StartPeerLink()
         {
             if (peerLink != null) peerLink.Dispose();
@@ -554,8 +716,9 @@ namespace Btds
             try
             {
                 string text = ReadPeerConfiguration();
-                if (text.Length == 0) return;
-                peers = new PeerConfig(text);
+                sharing = null;
+                peers = RestoreSharing(text.Length == 0 ? null : new PeerConfig(text));
+                if (peers == null) return;
                 foreach (var entry in peers.Labels)
                     endpointList.Items.Add(new PeerEndpoint { Address = entry.Key, Label = entry.Value });
                 if (!peers.HasTunnelAddress())
@@ -564,6 +727,13 @@ namespace Btds
                     return;
                 }
                 var config = peers;
+                if (sharing != null)
+                {
+                    UpdateShareSpeakers(false);
+                    AttachShare(config, sharing.Latest, sharing.Receive);
+                    sharing.Trigger();
+                    return;
+                }
                 peerLink = new PeerLink(config, ReleaseForPeer, ReadPeerStatus,
                     (peer, address, command) => PinRequest(config, peer, address, command));
                 status.Text = "";
@@ -580,6 +750,13 @@ namespace Btds
             }
         }
 
+        private void SharePowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
+        {
+            if (args.Mode == Microsoft.Win32.PowerModes.Resume) PeerNetworkChanged(sender, args);
+        }
+
+        internal ShareSession Sharing { get { return sharing; } }
+
         private void PeerNetworkChanged(object sender, EventArgs e)
         {
             if (!IsHandleCreated || IsDisposed) return;
@@ -587,6 +764,16 @@ namespace Btds
             {
                 BeginInvoke((Action)delegate
                 {
+                    if (!IsDisposed && sharing != null)
+                    {
+                        var addresses = PeerConfig.TunnelAddresses().Take(2).ToArray();
+                        if (addresses.Length == 1 && sharing.ChangeAddress(addresses[0]))
+                        {
+                            StartPeerLink();
+                            return;
+                        }
+                        sharing.Trigger();
+                    }
                     if (!IsDisposed && peers != null && peers.HasTunnelAddress() != (peerLink != null))
                         StartPeerLink();
                 });
@@ -595,6 +782,11 @@ namespace Btds
         }
 
         private string ReleaseForPeer(string peer, string address)
+        {
+            return ReleaseForPeer(peer, address, null);
+        }
+
+        private string ReleaseForPeer(string peer, string address, Func<bool> authorized)
         {
             if (!handoff.Wait(0)) return "BUSY";
             try
@@ -609,7 +801,7 @@ namespace Btds
                 if (!device.Connected && reservations.TryGetValue(numeric, out reservation)
                     && reservation.Item1 != peer && DateTime.UtcNow < reservation.Item2) return "BUSY";
                 reservations[numeric] = Tuple.Create(peer, DateTime.UtcNow.AddSeconds(30));
-                return PeerHandoff.Release(numeric);
+                return PeerHandoff.Release(numeric, authorized);
             }
             catch (Win32Exception) { return "UNAVAILABLE"; }
             catch (InvalidOperationException) { return "UNAVAILABLE"; }
@@ -626,7 +818,8 @@ namespace Btds
             switching = true;
             soundSettings.Visible = false;
             UpdateActions();
-            PeerConfig config = peers;
+            var activePeers = sharing == null ? peers : sharing.Configuration();
+            PeerConfig config = activePeers == null ? null : activePeers.Select(address);
             var endpoints = endpointList.Items.OfType<PeerEndpoint>().ToArray();
             var dialog = new SwitchProgress(this);
             dialog.Show(this);
@@ -635,6 +828,7 @@ namespace Btds
             status.Text = "切替を開始しました…";
             string outcome = "UNAVAILABLE";
             string fixedState = null;
+            string blockedPeer = null;
             try
             {
                 outcome = await Task.Run(async () =>
@@ -644,7 +838,8 @@ namespace Btds
                     if (current == null) return "UNREGISTERED";
                     if (fixedEndpoint.Length != 0)
                     {
-                        string localResult = await TakeMultipoint(config, address, fixedEndpoint, connector, progress).ConfigureAwait(false);
+                        string localResult = await TakeMultipoint(config, address, fixedEndpoint, connector, progress,
+                            peer => blockedPeer = peer).ConfigureAwait(false);
                         if ((localResult == "ROUTED" || localResult == "LINK_ONLY") && fixedEndpoint != Multipoint.Local)
                         {
                             progress.Report(Tuple.Create(3, "固定端末の接続を確認しています"));
@@ -722,6 +917,8 @@ namespace Btds
                 if (outcome == "ROUTED")
                     title = fixedState == Multipoint.FixedDisconnected ? "固定端末が切断されました" : "固定端末の状態を確認できませんでした";
             }
+            if (outcome == "MULTIPOINT_BLOCKED" && blockedPeer != null)
+                result = blockedPeer + " の固定設定を確認できません。「接続を残す端末」で設定を確認してください。";
             if (outcome == "LINK_ONLY") dialog.OfferSoundSettings(OpenSoundSettings);
             dialog.Complete(title, result, outcome == "ROUTED" && !fixedWarning);
             await RefreshDevices();
@@ -731,16 +928,25 @@ namespace Btds
             UpdateActions();
         }
 
-        private static async Task<string> TakeMultipoint(PeerConfig config, string address, string fixedEndpoint,
-            string connector, IProgress<Tuple<int, string>> progress)
+        private async Task<string> TakeMultipoint(PeerConfig config, string address, string fixedEndpoint,
+            string connector, IProgress<Tuple<int, string>> progress, Action<string> failed)
         {
             if (config == null || !config.HasTunnelAddress()) return "MULTIPOINT_BLOCKED";
             progress.Report(Tuple.Create(0, "固定端末と交代する端末の接続状態を確認しています"));
-            string target = fixedEndpoint == Multipoint.Local ? config.Local : fixedEndpoint;
-            if (!GroupPinRequest(config, config.Peers.Keys, "VERIFY", address, target)) return "MULTIPOINT_BLOCKED";
+            var session = sharing;
+            Func<string, string, string> verify = (peer, command) =>
+            {
+                string reply;
+                try { reply = PeerLink.Request(config, peer, command, address); }
+                catch (IOException) { reply = "UNAVAILABLE"; }
+                catch (SocketException) { reply = "UNAVAILABLE"; }
+                if (reply != "PIN_READY") failed(config.Labels[peer]);
+                return reply;
+            };
+            if (!ShareSession.VerifyFixed(session, config, fixedEndpoint, verify)) return "MULTIPOINT_BLOCKED";
             var states = await QueryStates(config, address).ConfigureAwait(false);
             string source;
-            if (!Multipoint.TryPlan(states, fixedEndpoint, out source)) return "MULTIPOINT_BLOCKED";
+            if (!ShareSession.Switch(session, states, fixedEndpoint, out source)) return "MULTIPOINT_BLOCKED";
             return PeerHandoff.ConnectAfterRelease(address, connector, () =>
             {
                 if (source != null)
@@ -749,10 +955,10 @@ namespace Btds
                     string released = PeerLink.Request(config, source, "RELEASE", address);
                     if (released != "RELEASED") return released == "UNAVAILABLE" ? "MULTIPOINT_BLOCKED" : released;
                 }
-                if (!GroupPinRequest(config, config.Peers.Keys, "VERIFY", address, target)) return "MULTIPOINT_BLOCKED";
+                if (!ShareSession.VerifyFixed(session, config, fixedEndpoint, verify)) return "MULTIPOINT_BLOCKED";
                 var latest = QueryStates(config, address).GetAwaiter().GetResult();
                 string occupied;
-                if (!Multipoint.TryPlan(latest, fixedEndpoint, out occupied) || occupied != null)
+                if (!ShareSession.Switch(session, latest, fixedEndpoint, out occupied) || occupied != null)
                     return "MULTIPOINT_BLOCKED";
                 progress.Report(Tuple.Create(2, "この PC の Bluetooth 接続と音声出力先を確認しています"));
                 return "RELEASED";
@@ -814,6 +1020,7 @@ namespace Btds
                 using (var key = Registry.CurrentUser.CreateSubKey(OptionsKey + @"\Devices"))
                     key.SetValue(DeviceKey(selected), 1);
                 UpdateRegistered(selected);
+                UpdateShareSpeakers(true);
             }
         }
 

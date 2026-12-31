@@ -9,11 +9,15 @@ namespace Btds
 {
     internal static class PeerHandoff
     {
-        public static string Release(ulong address)
+        public static string Release(ulong address, Func<bool> authorized = null)
         {
             BluetoothDevice device = FindPaired(address);
             if (device == null) return "UNREGISTERED";
-            if (device.Connected && NativeBluetoothDisconnect.Request(address) != 0) return "UNAVAILABLE";
+            if (device.Connected)
+            {
+                if (authorized != null && !authorized()) return "UNAVAILABLE";
+                if (NativeBluetoothDisconnect.Request(address) != 0) return "UNAVAILABLE";
+            }
 
             var clock = Stopwatch.StartNew();
             long detachedSince = -1;

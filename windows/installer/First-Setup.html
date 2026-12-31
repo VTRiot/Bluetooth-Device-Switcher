@@ -19,6 +19,7 @@
   <p>同じ Bluetooth スピーカーやヘッドホンを、2台の端末で切り替える手順です。まず<a href="#prepare">両方の端末を準備</a>し、その後で使う組み合わせの招待手順へ進んでください。</p>
   <nav aria-label="端末の組み合わせ">
     <ul>
+      <li><a href="#sharing">端末をまとめて共有する</a></li>
       <li><a href="#windows-android">Windows と Android</a></li>
       <li><a href="#windows-windows">Windows 同士</a></li>
       <li><a href="#android-android">Android 同士</a></li>
@@ -32,8 +33,8 @@
 
   <h3>使う端末に BTDS を入れる</h3>
   <ul>
-    <li><strong>Windows</strong>の場合は <code>BTDS-Setup-1.0.2.exe</code> を実行します。このガイドがセットアップの完了画面から開いた PC にはインストール済みです。2台目の PC 用は下の Releases から入手できます。</li>
-    <li><strong>Android</strong>の場合は、下の QR コードをカメラで読み、Releases の「Assets」から <code>BTDS-Android-1.0.2.apk</code> を入手します。APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、APK を開いたブラウザまたはファイルアプリを許可してください。</li>
+    <li><strong>Windows</strong>の場合は <code>BTDS-Setup-1.2.0.exe</code> を実行します。このガイドがセットアップの完了画面から開いた PC にはインストール済みです。2台目の PC 用は下の Releases から入手できます。</li>
+    <li><strong>Android</strong>の場合は、下の QR コードをカメラで読み、Releases の「Assets」から <code>BTDS-Android-1.2.0.apk</code> を入手します。APK を開き、Android の案内に沿ってインストールします。提供元の許可を求められたら、APK を開いたブラウザまたはファイルアプリを許可してください。</li>
   </ul>
   <p><a href="https://github.com/VTRiot/Bluetooth-Device-Switcher/releases"><img src="Android-Download.png" alt="GitHub Releases を開く QR コード" width="216" height="216"><br>Bluetooth Device Switcher の Releases</a></p>
   <details>
@@ -49,6 +50,14 @@
   </ol>
 
   <h2>2. BTDS で端末を招待する</h2>
+  <h3 id="sharing">端末をまとめて共有する</h3>
+  <p>3台目以降は、共有済みの1台と新しい端末だけで登録できます。ほかの端末の承認は不要です。</p>
+  <ol>
+    <li>Windows では「機器・端末を管理」→「切替端末の追加・編集」→「共有を設定」、Android では右上のメニュー→「共有を設定」を開きます。</li>
+    <li>片方で「共有 QR を表示」、もう片方で「共有 QR を読み取る」を押します。Android はカメラ、Windows は QR の画像ファイルを使います。</li>
+    <li>名前と照合値が一致したら、両画面で「加える」「加わる」を押します。音声機器は各端末でペアリングして BTDS に追加してください。</li>
+  </ol>
+  <p>以下は端末を個別に登録する場合の手順です。</p>
   <h3 id="windows-android">Windows と Android</h3>
   <ol>
     <li>PC の BTDS で「機器・端末を管理」→「切替端末の追加・編集」→「招待を送る」を開きます。Android を選ぶか相手の Tailscale IPv4 を入力し、「QR を表示」を押します。</li>
@@ -69,7 +78,7 @@
   </ol>
   <h2>マルチポイントで1台の接続を残す</h2>
   <ol>
-    <li>ヘッドホンのマルチポイントを有効にします。参加する全端末を BTDS 1.0.2 に更新し、同じヘッドホンを BTDS に追加して、参加端末を互いに登録します。</li>
+    <li>ヘッドホンのマルチポイントを有効にします。参加する全端末を BTDS 1.2.0 に更新し、同じヘッドホンを BTDS に追加して、「共有を設定」で同じ共有に加えます。</li>
     <li>いずれかの BTDS でヘッドホンを選び、接続状態の左にあるトグルで固定する端末をオンにします。設定は参加端末に反映されます。</li>
     <li>使いたい端末で「この PC で使う」または「このスマホで使う」を押すと、BTDS は固定側の接続を維持して、残り1枠を切り替えます。</li>
   </ol>

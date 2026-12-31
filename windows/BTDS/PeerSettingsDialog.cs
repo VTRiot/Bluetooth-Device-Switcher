@@ -71,7 +71,8 @@ namespace Btds
             layout.Controls.Add(Actions(invite, import), 0, 4);
             layout.Controls.Add(Actions(add, edit, remove), 0, 5);
             layout.Controls.Add(error, 0, 6);
-            layout.Controls.Add(Actions(save, cancel), 0, 7);
+            var share = ActionButton("共有を設定", owner.OpenSharing);
+            layout.Controls.Add(Actions(save, cancel, share), 0, 7);
             Controls.Add(layout);
             ResumeLayout(false);
         }

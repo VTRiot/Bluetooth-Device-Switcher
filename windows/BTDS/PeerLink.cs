@@ -13,7 +13,12 @@ using System.Threading.Tasks;
 
 namespace Btds
 {
-    internal sealed class PeerReplyException : IOException
+    internal sealed class PeerClosedException : PeerReplyException
+    {
+        internal PeerClosedException() : base("Peer closed before response.") { }
+    }
+
+    internal class PeerReplyException : IOException
     {
         internal PeerReplyException(string message, IOException cause = null) : base(message, cause) { }
     }
@@ -23,6 +28,25 @@ namespace Btds
         public readonly string Local;
         public readonly Dictionary<string, byte[]> Peers = new Dictionary<string, byte[]>();
         public readonly Dictionary<string, string> Labels = new Dictionary<string, string>();
+
+        internal Func<string, PeerConfig> ForSpeaker;
+        internal Func<string, TcpClient> Dial = null;
+        internal Func<string, string, string, Func<byte[], string>, string> Route;
+
+        internal PeerConfig(string local, IDictionary<string, byte[]> keys, IDictionary<string, string> labels)
+        {
+            Local = TailAddress(local);
+            foreach (var entry in keys)
+            {
+                Peers.Add(entry.Key, entry.Value);
+                Labels.Add(entry.Key, labels[entry.Key]);
+            }
+        }
+
+        internal PeerConfig Select(string speaker)
+        {
+            return ForSpeaker == null ? this : ForSpeaker(speaker);
+        }
 
         public PeerConfig(string text)
         {
@@ -123,14 +147,32 @@ namespace Btds
 
         public static string Request(PeerConfig config, string peer, string command, string address)
         {
-            using (var client = new TcpClient(new IPEndPoint(IPAddress.Parse(config.Local), 0)))
+            if (config.Route != null)
+                return config.Route(peer, command, address, key => SendRequest(config, peer, command, address, key));
+            return SendRequest(config, peer, command, address, config.Peers[peer]);
+        }
+
+        private static string SendRequest(PeerConfig config, string peer, string command, string address, byte[] key)
+        {
+            using (var client = Open(config.Dial, IPAddress.Parse(config.Local), peer, Port))
             {
-                var pending = client.BeginConnect(IPAddress.Parse(peer), Port, null, null);
+                return Exchange(client.GetStream(), key, command, address);
+            }
+        }
+
+        internal static TcpClient Open(Func<string, TcpClient> dial, IPAddress local, string peer, int port)
+        {
+            if (dial != null) return dial(peer);
+            var client = new TcpClient(new IPEndPoint(local, 0));
+            try
+            {
+                var pending = client.BeginConnect(IPAddress.Parse(peer), port, null, null);
                 using (var signal = pending.AsyncWaitHandle)
                     if (!signal.WaitOne(3000)) throw new IOException("Peer connection timed out.");
                 client.EndConnect(pending);
-                return Exchange(client.GetStream(), config.Peers[peer], command, address);
+                return client;
             }
+            catch { client.Dispose(); throw; }
         }
 
         internal static Dictionary<string, string> RequestDirectory(PeerConfig config, string peer)
@@ -151,6 +193,15 @@ namespace Btds
             return found;
         }
 
+        internal static byte[] ShareGreeting(NetworkStream stream)
+        {
+            string line = Read(stream, 3000);
+            if (!Regex.IsMatch(line, @"\ABTDS1 [0-9a-f]{32}\z")) throw new IOException();
+            Send(stream, "SHARE");
+            if (Read(stream, 3000) != "READY") throw new IOException();
+            return Encoding.ASCII.GetBytes(line.Substring(6));
+        }
+
         internal static string Exchange(NetworkStream stream, byte[] key, string command, string address)
         {
             string challenge = Read(stream, 3000);
@@ -162,8 +213,9 @@ namespace Btds
             {
                 Send(stream, command + " " + address + " " + Sign(key, "request " + body));
                 result = Read(stream, command == "RELEASE" || command.StartsWith("PIN_SET_", StringComparison.Ordinal)
-                    ? 23000 : 4000, directory ? DirectoryFrameLimit : 128).Split(' ');
+                    ? 23000 : 4000, directory ? DirectoryFrameLimit : 128, true).Split(' ');
             }
+            catch (PeerClosedException) { throw; }
             catch (IOException failed) { throw new PeerReplyException("Peer did not complete the exchange.", failed); }
             if (result.Length != 2 || !Regex.IsMatch(result[0], directory ? @"\AD[A-Za-z0-9+/]*={0,2}\z" : @"\A[A-Z_]{1,24}\z") ||
                 !Matches(key, "response " + body + " " + result[0], result[1])) throw new PeerReplyException("Invalid response.");
@@ -172,24 +224,39 @@ namespace Btds
 
         internal static void Respond(NetworkStream stream, byte[] key, string peer, Func<string, string, string> release,
             Func<string, string> status = null, Func<string> directory = null, string deviceKind = null,
-            Func<string, string, string, string> pin = null)
+            Func<string, string, string, string> pin = null, byte[] alternate = null,
+            Func<byte[], bool> authorized = null, Action<NetworkStream, string> share = null, Func<string, string, Func<bool>, string> guardedRelease = null, Action<string,string> requested = null)
         {
             byte[] nonce = new byte[16];
             using (var random = RandomNumberGenerator.Create()) random.GetBytes(nonce);
             string challenge = Hex(nonce);
             Send(stream, "BTDS1 " + challenge);
-            string[] request = Read(stream, 3000).Split(' ');
+            string line = Read(stream, 3000);
+            if (line == "SHARE" && share != null)
+            {
+                Send(stream, "READY");
+                share(stream, challenge);
+                return;
+            }
+            string[] request = line.Split(' ');
             bool pinCommand = request.Length == 3 && pin != null
                 && Regex.IsMatch(request[0], @"\APIN_(SET|CHECK|APPLY|VERIFY)_(OFF|100_[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3})\z");
             if (request.Length != 3 || (!pinCommand && request[0] != "PING" && request[0] != "RELEASE" && request[0] != "STATUS"
                 && (request[0] != "DIRECTORY" || directory == null) && (request[0] != "DEVICE_TYPE" || deviceKind == null)) ||
                 !Regex.IsMatch(request[1], @"\A[0-9A-F]{12}\z")) return;
             string body = challenge + " " + request[0] + " " + request[1];
-            if (!Matches(key, "request " + body, request[2])) return;
+            if (key == null || !Matches(key, "request " + body, request[2]))
+            {
+                if (alternate == null || !Matches(alternate, "request " + body, request[2])) return;
+                key = alternate;
+            }
+            Func<bool> valid = () => authorized == null || authorized(key);
+            if (!valid()) return;
+            if (requested != null && request[0] != "DIRECTORY") requested(peer, request[1]);
             string result = pinCommand ? pin(peer, request[1], request[0])
                 : request[0] == "DEVICE_TYPE" ? deviceKind : request[0] == "DIRECTORY" ? directory()
                 : request[0] == "PING" ? "READY" : request[0] == "STATUS"
-                ? (status == null ? "UNKNOWN" : status(request[1])) : release(peer, request[1]);
+                ? (status == null ? "UNKNOWN" : status(request[1])) : guardedRelease == null ? release(peer, request[1]) : guardedRelease(peer, request[1], valid);
             Send(stream, result + " " + Sign(key, "response " + body + " " + result));
         }
 
@@ -205,7 +272,7 @@ namespace Btds
             return "D" + Convert.ToBase64String(Encoding.UTF8.GetBytes(rows.ToString()));
         }
 
-        private static string Read(NetworkStream stream, int timeout, int limit = 128)
+        private static string Read(NetworkStream stream, int timeout, int limit = 128, bool response = false)
         {
             var clock = Stopwatch.StartNew();
             var line = new StringBuilder();
@@ -215,6 +282,7 @@ namespace Btds
                 if (remaining <= 0) throw new IOException("Peer deadline.");
                 stream.ReadTimeout = remaining;
                 int value = stream.ReadByte();
+                if (response && value == -1 && line.Length == 0) throw new PeerClosedException();
                 if (value == '\n') return line.ToString();
                 if (value < 32 || value > 126) throw new IOException("Invalid frame.");
                 line.Append((char)value);

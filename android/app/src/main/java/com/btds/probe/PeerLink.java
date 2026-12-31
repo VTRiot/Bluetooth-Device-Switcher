@@ -16,6 +16,8 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 final class PeerLink {
+    static final class Closed extends IOException {}
+
     private static final int PORT = 47683;
     private static final int DIRECTORY_FRAME_LIMIT = 16_384;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -32,10 +34,45 @@ final class PeerLink {
         String request(String peer, String device, String command) throws IOException;
     }
 
+    interface Dial { Socket open(String peer) throws IOException; }
+
+    static Socket open(Dial dial, java.net.InetAddress local, String peer, int port) throws IOException {
+        if (dial != null) return dial.open(peer);
+        var socket = new Socket();
+        try {
+            socket.bind(new InetSocketAddress(local, 0));
+            socket.connect(new InetSocketAddress(peer, port), 3000);
+            return socket;
+        } catch (IOException failed) {
+            socket.close();
+            throw failed;
+        }
+    }
+
     static final class Config {
+        Dial dial;
         final String local;
         final Map<String, byte[]> peers;
         final Map<String, String> labels;
+
+        interface Send { String request(byte[] key) throws IOException; }
+        interface Route { String send(String peer, String command, String address, Send send) throws IOException; }
+        java.util.function.Function<String, Config> forSpeaker;
+        Config source = this;
+        Route route;
+
+        Config(String local, Map<String, byte[]> keys, Map<String, String> labels) {
+            this.local = tailAddress(local);
+            peers = Collections.unmodifiableMap(new LinkedHashMap<>(keys));
+            this.labels = Collections.unmodifiableMap(new LinkedHashMap<>(labels));
+        }
+
+        Config select(String speaker) {
+            if (forSpeaker == null) return this;
+            var selected = forSpeaker.apply(speaker);
+            selected.source = this;
+            return selected;
+        }
 
         Config(String text) {
             String[] lines = text.trim().split("\\R");
@@ -79,7 +116,7 @@ final class PeerLink {
         }
     }
 
-    static final class Listener implements AutoCloseable {
+    static final class Listener implements java.io.Closeable {
         private final ServerSocket server;
         private Socket active;
 
@@ -128,13 +165,24 @@ final class PeerLink {
     }
 
     static String request(Config config, String peer, String command, String address) throws IOException {
-        byte[] key = config.peers.get(peer);
+        if (config.route != null)
+            return config.route.send(peer, command, address, key -> sendRequest(config, peer, command, address, key));
+        return sendRequest(config, peer, command, address, config.peers.get(peer));
+    }
+
+    private static String sendRequest(Config config, String peer, String command, String address, byte[] key) throws IOException {
         if (key == null) throw new IOException("Unregistered peer");
-        try (Socket socket = new Socket()) {
-            socket.bind(new InetSocketAddress(config.local, 0));
-            socket.connect(new InetSocketAddress(peer, PORT), 3_000);
+        try (Socket socket = open(config.dial, java.net.InetAddress.getByName(config.local), peer, PORT)) {
             return exchange(socket, key, command, address);
         }
+    }
+
+    static byte[] shareGreeting(Socket socket) throws IOException {
+        var line = read(socket, 3000);
+        if (!line.matches("BTDS1 [0-9a-f]{32}")) throw new IOException();
+        send(socket, "SHARE");
+        if (!read(socket, 3000).equals("READY")) throw new IOException();
+        return line.substring(6).getBytes(StandardCharsets.US_ASCII);
     }
 
     static String exchange(Socket socket, byte[] key, String command, String address) throws IOException {
@@ -144,7 +192,7 @@ final class PeerLink {
         send(socket, command + " " + address + " " + sign(key, "request " + body));
         boolean directory = command.equals("DIRECTORY");
         String[] response = read(socket, command.equals("RELEASE") || command.startsWith("PIN_SET_") ? 23_000 : 4_000,
-                directory ? DIRECTORY_FRAME_LIMIT : 128).split(" ", -1);
+                directory ? DIRECTORY_FRAME_LIMIT : 128, true).split(" ", -1);
         if (response.length != 2 || !response[0].matches(directory ? "D[A-Za-z0-9+/]*={0,2}" : "[A-Z_]{1,24}")
                 || !matches(key, "response " + body + " " + response[0], response[1])) {
             throw new IOException("Invalid response");
@@ -162,11 +210,30 @@ final class PeerLink {
 
     private static void respond(Socket socket, byte[] key, String peer, Release release, Status status,
             Config config, String deviceKind, Pin pin) throws IOException {
+        respond(socket, key, peer, release, status, config, deviceKind, pin, null, null, null, null);
+    }
+
+    interface GuardedRelease {
+        default void requested(String peer, String speaker) {}
+        String request(String peer, String device, java.util.function.BooleanSupplier valid) throws IOException;
+    }
+
+    interface Share { void accept(Socket socket, String challenge) throws IOException; }
+
+    static void respond(Socket socket, byte[] key, String peer, Release release, Status status,
+                        Config config, String deviceKind, Pin pin, byte[] alternate,
+                        java.util.function.Predicate<byte[]> authorized, Share share, GuardedRelease guarded) throws IOException {
         byte[] nonce = new byte[16];
         RANDOM.nextBytes(nonce);
         String challenge = hex(nonce);
         send(socket, "BTDS1 " + challenge);
-        String[] request = read(socket, 3_000).split(" ", -1);
+        String line = read(socket, 3_000);
+        if (line.equals("SHARE") && share != null) {
+            send(socket, "READY");
+            share.accept(socket, challenge);
+            return;
+        }
+        String[] request = line.split(" ", -1);
         boolean pinCommand = request.length == 3 && pin != null
                 && request[0].matches("PIN_(SET|CHECK|APPLY|VERIFY)_(OFF|100_[0-9]{1,3}_[0-9]{1,3}_[0-9]{1,3})");
         if (request.length != 3 || !(pinCommand || request[0].equals("PING") || request[0].equals("RELEASE")
@@ -174,13 +241,20 @@ final class PeerLink {
                 || (deviceKind != null && request[0].equals("DEVICE_TYPE")))
                 || !request[1].matches("[0-9A-F]{12}")) return;
         String body = challenge + " " + request[0] + " " + request[1];
-        if (!matches(key, "request " + body, request[2])) return;
+        if (key == null || !matches(key, "request " + body, request[2])) {
+            if (alternate == null || !matches(alternate, "request " + body, request[2])) return;
+            key = alternate;
+        }
+        byte[] accepted = key;
+        java.util.function.BooleanSupplier valid = () -> authorized == null || authorized.test(accepted);
+        if (!valid.getAsBoolean()) return;
+        if (guarded != null && !request[0].equals("DIRECTORY")) guarded.requested(peer, request[1]);
         String result = pinCommand ? pin.request(peer, request[1], request[0]) : switch (request[0]) {
             case "PING" -> "READY";
             case "STATUS" -> status.request(request[1]);
             case "DIRECTORY" -> config.directoryFor(peer);
             case "DEVICE_TYPE" -> deviceKind;
-            default -> release.request(peer, request[1]);
+            default -> guarded == null ? release.request(peer, request[1]) : guarded.request(peer, request[1], valid);
         };
         send(socket, result + " " + sign(key, "response " + body + " " + result));
     }
@@ -202,6 +276,10 @@ final class PeerLink {
     }
 
     private static String read(Socket socket, int timeout, int limit) throws IOException {
+        return read(socket, timeout, limit, false);
+    }
+
+    private static String read(Socket socket, int timeout, int limit, boolean response) throws IOException {
         long end = System.nanoTime() + timeout * 1_000_000L;
         StringBuilder line = new StringBuilder();
         while (line.length() < limit) {
@@ -209,6 +287,7 @@ final class PeerLink {
             if (remaining <= 0) throw new IOException("Peer deadline");
             socket.setSoTimeout((int) remaining);
             int value = socket.getInputStream().read();
+            if (response && value == -1 && line.length() == 0) throw new Closed();
             if (value == '\n') return line.toString();
             if (value < 32 || value > 126) throw new IOException("Invalid frame");
             line.append((char) value);
